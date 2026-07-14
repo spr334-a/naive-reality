@@ -1,0 +1,12 @@
+{
+  "listen": "socks://127.0.0.1:1080",
+  "proxy": "https://user:pass@example.com:443",
+  "reality": {
+    "address": "203.0.113.10:443",
+    "serverName": "example.com",
+    "publicKey": "<raw-url-base64-x25519-public-key>",
+    "shortId": "0123456789abcdef",
+    "clientVersion": "26.3.27"
+  }
+}
+

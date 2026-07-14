@@ -1,0 +1,1407 @@
+From 92e09e0ae67899daa12d79f06f85301fe45a2edc Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sun, 12 Jul 2026 14:40:26 +0800
+Subject: [PATCH] feat: add REALITY TLS for Naive H2
+
+---
+ src/net/http/http_network_session.cc          |   3 +-
+ src/net/http/http_network_session.h           |   6 +
+ src/net/socket/connect_job.cc                 |   6 +-
+ src/net/socket/connect_job.h                  |   4 +-
+ src/net/socket/connect_job_params_factory.cc  |  24 +-
+ src/net/socket/ssl_client_socket_impl.cc      | 274 ++++++++++++++++--
+ src/net/socket/ssl_client_socket_impl.h       |   7 +
+ src/net/ssl/ssl_config.h                      |  22 ++
+ src/net/tools/naive/naive_config.cc           | 139 +++++++++
+ src/net/tools/naive/naive_config.h            |   3 +
+ src/net/tools/naive/naive_proxy_bin.cc        |   5 +
+ .../src/include/openssl/prefix_symbols.h      |   6 +
+ .../boringssl/src/include/openssl/ssl.h       |  18 ++
+ .../boringssl/src/ssl/extensions.cc           |   9 +-
+ .../boringssl/src/ssl/handshake_client.cc     | 106 ++++++-
+ src/third_party/boringssl/src/ssl/internal.h  |  19 ++
+ .../boringssl/src/ssl/ssl_key_share.cc        |  24 ++
+ src/third_party/boringssl/src/ssl/ssl_lib.cc  |  44 ++-
+ .../boringssl/src/ssl/tls13_client.cc         |   8 +
+ 19 files changed, 689 insertions(+), 38 deletions(-)
+
+diff --git a/src/net/http/http_network_session.cc b/src/net/http/http_network_session.cc
+index 0ccbec3f..b5d1dd93 100644
+--- a/src/net/http/http_network_session.cc
++++ b/src/net/http/http_network_session.cc
+@@ -425,7 +425,8 @@ CommonConnectJobParams HttpNetworkSession::CreateCommonConnectJobParams(
+       context_.network_quality_estimator, context_.net_log,
+       for_websockets ? &websocket_endpoint_lock_manager_ : nullptr,
+       context_.http_server_properties, &next_protos_, &application_settings_,
+-      &params_.ignore_certificate_errors, &params_.enable_early_data);
++      &params_.ignore_certificate_errors, &params_.enable_early_data,
++      params_.reality_config ? &*params_.reality_config : nullptr);
+ }
+ 
+ void HttpNetworkSession::ApplyTestingFixedPort(
+diff --git a/src/net/http/http_network_session.h b/src/net/http/http_network_session.h
+index 0097a398..6dae5728 100644
+--- a/src/net/http/http_network_session.h
++++ b/src/net/http/http_network_session.h
+@@ -34,6 +34,7 @@
+ #include "net/socket/websocket_endpoint_lock_manager.h"
+ #include "net/spdy/spdy_session_pool.h"
+ #include "net/ssl/ssl_client_session_cache.h"
++#include "net/ssl/ssl_config.h"
+ #include "net/third_party/quiche/src/quiche/http2/core/spdy_protocol.h"
+ 
+ namespace net {
+@@ -163,6 +164,11 @@ struct NET_EXPORT HttpNetworkSessionParams {
+ 
+   // Whether to use the ALPN information in the DNS HTTPS record.
+   bool use_dns_https_svcb_alpn = true;
++
++  // Optional REALITY identity for the one HTTPS proxy configured in this
++  // URLRequestContext. Dedicated contexts keep socket and H2 pool identities
++  // isolated from normal PKI connections and other REALITY identities.
++  std::optional<RealityConfig> reality_config;
+ };
+ 
+ // Structure with pointers to the dependencies of the HttpNetworkSession.
+diff --git a/src/net/socket/connect_job.cc b/src/net/socket/connect_job.cc
+index 7306f3ad..f0d5b1ba 100644
+--- a/src/net/socket/connect_job.cc
++++ b/src/net/socket/connect_job.cc
+@@ -46,7 +46,8 @@ CommonConnectJobParams::CommonConnectJobParams(
+     const NextProtoVector* alpn_protos,
+     const SSLConfig::ApplicationSettings* application_settings,
+     const bool* ignore_certificate_errors,
+-    const bool* enable_early_data)
++    const bool* enable_early_data,
++    const RealityConfig* reality_config)
+     : client_socket_factory(client_socket_factory),
+       host_resolver(host_resolver),
+       http_auth_cache(http_auth_cache),
+@@ -65,7 +66,8 @@ CommonConnectJobParams::CommonConnectJobParams(
+       alpn_protos(alpn_protos),
+       application_settings(application_settings),
+       ignore_certificate_errors(ignore_certificate_errors),
+-      enable_early_data(enable_early_data) {}
++      enable_early_data(enable_early_data),
++      reality_config(reality_config) {}
+ 
+ CommonConnectJobParams::CommonConnectJobParams(
+     const CommonConnectJobParams& other) = default;
+diff --git a/src/net/socket/connect_job.h b/src/net/socket/connect_job.h
+index fb63230d..09e5351e 100644
+--- a/src/net/socket/connect_job.h
++++ b/src/net/socket/connect_job.h
+@@ -84,7 +84,8 @@ struct NET_EXPORT_PRIVATE CommonConnectJobParams {
+       const NextProtoVector* alpn_protos,
+       const SSLConfig::ApplicationSettings* application_settings,
+       const bool* ignore_certificate_errors,
+-      const bool* enable_early_data);
++      const bool* enable_early_data,
++      const RealityConfig* reality_config);
+   CommonConnectJobParams(const CommonConnectJobParams& other);
+   ~CommonConnectJobParams();
+ 
+@@ -113,6 +114,7 @@ struct NET_EXPORT_PRIVATE CommonConnectJobParams {
+   raw_ptr<const SSLConfig::ApplicationSettings> application_settings;
+   raw_ptr<const bool> ignore_certificate_errors;
+   raw_ptr<const bool> enable_early_data;
++  raw_ptr<const RealityConfig> reality_config;
+ };
+ 
+ // When a host resolution completes, OnHostResolutionCallback() is invoked. If
+diff --git a/src/net/socket/connect_job_params_factory.cc b/src/net/socket/connect_job_params_factory.cc
+index 83ba68d5..e79727cb 100644
+--- a/src/net/socket/connect_job_params_factory.cc
++++ b/src/net/socket/connect_job_params_factory.cc
+@@ -206,6 +206,24 @@ ConnectJobParams CreateProxyParams(
+     proxy_server_ssl_config.proxy_chain = proxy_chain;
+     proxy_server_ssl_config.proxy_chain_index = proxy_chain_index;
+     proxy_server_ssl_config.session_usage = SessionUsage::kProxy;
++
++    if (common_connect_job_params->reality_config != nullptr) {
++      const RealityConfig& reality = *common_connect_job_params->reality_config;
++      // A REALITY identity is intentionally scoped to one exact HTTPS proxy.
++      // Never silently apply it to a chain member or fall back to ordinary PKI
++      // on a differently named proxy.
++      CHECK_EQ(proxy_chain.length(), 1u);
++      CHECK_EQ(proxy_chain_index, 0u);
++      CHECK(proxy_server.is_https());
++      CHECK_EQ(proxy_server.host_port_pair().host(), reality.server_name);
++      proxy_server_ssl_config.reality_config = reality;
++      proxy_server_ssl_config.version_min_override =
++          SSL_PROTOCOL_VERSION_TLS1_3;
++      proxy_server_ssl_config.version_max_override =
++          SSL_PROTOCOL_VERSION_TLS1_3;
++      proxy_server_ssl_config.early_data_enabled = false;
++      proxy_server_ssl_config.ech_config_list.clear();
++    }
+   }
+ 
+   // Create the nested parameters over which the connection to the proxy
+@@ -232,8 +250,12 @@ ConnectJobParams CreateProxyParams(
+     // TODO(crbug.com/40181080): For an http-like proxy, should this pass a
+     // `SchemeHostPort`, so proxies can participate in ECH? Note doing so
+     // with `SCHEME_HTTP` requires handling the HTTPS record upgrade.
++    const HostPortPair transport_endpoint =
++        proxy_server_ssl_config.reality_config
++            ? proxy_server_ssl_config.reality_config->address
++            : proxy_server.host_port_pair();
+     params = ConnectJobParams(base::MakeRefCounted<TransportSocketParams>(
+-        proxy_server.host_port_pair(), proxy_dns_network_anonymization_key,
++        transport_endpoint, proxy_dns_network_anonymization_key,
+         secure_dns_policy, target_network, resolution_callback,
+         SupportedProtocolsFromSSLConfig(proxy_server_ssl_config)));
+   } else {
+diff --git a/src/net/socket/ssl_client_socket_impl.cc b/src/net/socket/ssl_client_socket_impl.cc
+index b3d4cb91..bb296147 100644
+--- a/src/net/socket/ssl_client_socket_impl.cc
++++ b/src/net/socket/ssl_client_socket_impl.cc
+@@ -8,9 +8,11 @@
+ #include <string.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstring>
+ #include <map>
+ #include <memory>
++#include <ranges>
+ #include <string_view>
+ #include <utility>
+ 
+@@ -26,6 +28,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/notreached.h"
++#include "base/numerics/safe_conversions.h"
+ #include "base/rand_util.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/string_view_util.h"
+@@ -68,8 +71,12 @@
+ #include "third_party/boringssl/src/include/openssl/bytestring.h"
+ #include "third_party/boringssl/src/include/openssl/err.h"
+ #include "third_party/boringssl/src/include/openssl/evp.h"
++#include "third_party/boringssl/src/include/openssl/hmac.h"
+ #include "third_party/boringssl/src/include/openssl/mem.h"
++#include "third_party/boringssl/src/include/openssl/mldsa.h"
++#include "third_party/boringssl/src/include/openssl/sha2.h"
+ #include "third_party/boringssl/src/include/openssl/ssl.h"
++#include "third_party/boringssl/src/include/openssl/x509.h"
+ 
+ namespace net {
+ 
+@@ -338,8 +345,9 @@ int SSLClientSocketImpl::ExportKeyingMaterial(
+     std::optional<base::span<const uint8_t>> context,
+     base::span<uint8_t> out) {
+   DCHECK(base::IsStringASCII(label));
+-  if (!IsConnected())
++  if (!IsConnected()) {
+     return ERR_SOCKET_NOT_CONNECTED;
++  }
+ 
+   crypto::OpenSSLErrStackTracer err_tracer(FROM_HERE);
+ 
+@@ -389,6 +397,10 @@ int SSLClientSocketImpl::Connect(CompletionOnceCallback callback) {
+ void SSLClientSocketImpl::Disconnect() {
+   disconnected_ = true;
+ 
++  if (ssl_ && ssl_config_.reality_config) {
++    SSL_clear_reality_auth_key(ssl_.get());
++  }
++
+   // Shut down anything that may call us back.
+   cert_verifier_request_.reset();
+   weak_factory_.InvalidateWeakPtrs();
+@@ -433,11 +445,13 @@ int SSLClientSocketImpl::ConfirmHandshake(CompletionOnceCallback callback) {
+ bool SSLClientSocketImpl::IsConnected() const {
+   // If the handshake has not yet completed or the socket has been explicitly
+   // disconnected.
+-  if (!completed_connect_ || disconnected_)
++  if (!completed_connect_ || disconnected_) {
+     return false;
++  }
+   // If an asynchronous operation is still pending.
+-  if (user_read_buf_.get() || user_write_buf_.get())
++  if (user_read_buf_.get() || user_write_buf_.get()) {
+     return true;
++  }
+ 
+   return stream_socket_->IsConnected();
+ }
+@@ -445,11 +459,13 @@ bool SSLClientSocketImpl::IsConnected() const {
+ bool SSLClientSocketImpl::IsConnectedAndIdle() const {
+   // If the handshake has not yet completed or the socket has been explicitly
+   // disconnected.
+-  if (!completed_connect_ || disconnected_)
++  if (!completed_connect_ || disconnected_) {
+     return false;
++  }
+   // If an asynchronous operation is still pending.
+-  if (user_read_buf_.get() || user_write_buf_.get())
++  if (user_read_buf_.get() || user_write_buf_.get()) {
+     return false;
++  }
+ 
+   // If there is data read from the network that has not yet been consumed, do
+   // not treat the connection as idle.
+@@ -458,8 +474,9 @@ bool SSLClientSocketImpl::IsConnectedAndIdle() const {
+   // been flushed to the network. |Write| returns early, so this can cause race
+   // conditions which cause a socket to not be treated reusable when it should
+   // be. See https://crbug.com/466147.
+-  if (transport_adapter_->HasPendingReadData())
++  if (transport_adapter_->HasPendingReadData()) {
+     return false;
++  }
+ 
+   return stream_socket_->IsConnectedAndIdle();
+ }
+@@ -498,8 +515,9 @@ SSLClientSocketImpl::GetPeerApplicationSettings() const {
+ 
+ bool SSLClientSocketImpl::GetSSLInfo(SSLInfo* ssl_info) {
+   *ssl_info = SSLInfo();
+-  if (!server_cert_)
++  if (!server_cert_) {
+     return false;
++  }
+ 
+   ssl_info->cert = server_cert_verify_result_.verified_cert;
+   ssl_info->unverified_cert = server_cert_;
+@@ -599,8 +617,9 @@ int SSLClientSocketImpl::ReadIfReady(IOBuffer* buf,
+   if (rv == ERR_IO_PENDING) {
+     user_read_callback_ = std::move(callback);
+   } else {
+-    if (rv > 0)
++    if (rv > 0) {
+       was_ever_used_ = true;
++    }
+   }
+   return rv;
+ }
+@@ -674,8 +693,9 @@ int SSLClientSocketImpl::Init() {
+   crypto::OpenSSLErrStackTracer err_tracer(FROM_HERE);
+ 
+   ssl_.reset(SSL_new(context->ssl_ctx()));
+-  if (!ssl_ || !context->SetClientSocketForSSL(ssl_.get(), this))
++  if (!ssl_ || !context->SetClientSocketForSSL(ssl_.get(), this)) {
+     return ERR_UNEXPECTED;
++  }
+ 
+   const bool host_is_ip_address =
+       HostIsIPAddressNoBrackets(host_and_port_.host());
+@@ -690,6 +710,27 @@ int SSLClientSocketImpl::Init() {
+     return ERR_UNEXPECTED;
+   }
+ 
++  if (ssl_config_.reality_config) {
++    const RealityConfig& reality = *ssl_config_.reality_config;
++    if (ssl_config_.session_usage != SessionUsage::kProxy ||
++        host_is_ip_address || host_and_port_.host() != reality.server_name ||
++        ssl_config_.version_min_override != SSL_PROTOCOL_VERSION_TLS1_3 ||
++        ssl_config_.version_max_override != SSL_PROTOCOL_VERSION_TLS1_3 ||
++        !ssl_config_.ech_config_list.empty() ||
++        std::ranges::find(ssl_config_.alpn_protos, NextProto::kProtoHTTP2) ==
++            ssl_config_.alpn_protos.end()) {
++      return ERR_INVALID_ARGUMENT;
++    }
++    if (!SSL_set1_reality_config(ssl_.get(), reality.public_key.data(),
++                                 reality.client_version.data(),
++                                 reality.short_id.data())) {
++      return ERR_UNEXPECTED;
++    }
++    // REALITY v1 is a full-handshake-only protocol. BoringSSL's cache is
++    // already external, and this additionally suppresses TLS tickets.
++    SSL_set_options(ssl_.get(), SSL_OP_NO_TICKET);
++  }
++
+   const std::vector<uint16_t> supported_groups =
+       context_->config().GetSupportedGroups();
+   if (!SSL_set1_group_ids(ssl_.get(), supported_groups.data(),
+@@ -721,8 +762,9 @@ int SSLClientSocketImpl::Init() {
+             GetSessionCacheKey(peer_address.address()));
+       }
+     }
+-    if (session)
++    if (session) {
+       SSL_set_session(ssl_.get(), session.get());
++    }
+   }
+ 
+   transport_adapter_ = std::make_unique<SocketBIOAdapter>(
+@@ -750,7 +792,9 @@ int SSLClientSocketImpl::Init() {
+     return ERR_UNEXPECTED;
+   }
+ 
+-  SSL_set_early_data_enabled(ssl_.get(), ssl_config_.early_data_enabled);
++  SSL_set_early_data_enabled(ssl_.get(), ssl_config_.reality_config
++                                             ? false
++                                             : ssl_config_.early_data_enabled);
+ 
+   // TODO(crbug.com/41393419): Make this option not a no-op in BoringSSL and
+   // then disable it.
+@@ -763,8 +807,9 @@ int SSLClientSocketImpl::Init() {
+   // These are the remaining CBC-mode ECDSA ciphers.
+   std::string command("ALL:!aPSK:!ECDSA+SHA1:!3DES");
+ 
+-  if (ssl_config_.require_ecdhe)
++  if (ssl_config_.require_ecdhe) {
+     command.append(":!kRSA");
++  }
+ 
+   // Remove any disabled ciphers.
+   for (uint16_t id : context_->config().disabled_cipher_suites) {
+@@ -913,8 +958,9 @@ int SSLClientSocketImpl::Init() {
+ void SSLClientSocketImpl::DoReadCallback(int rv) {
+   // Since Run may result in Read being called, clear |user_read_callback_|
+   // up front.
+-  if (rv > 0)
++  if (rv > 0) {
+     was_ever_used_ = true;
++  }
+   user_read_buf_ = nullptr;
+   user_read_buf_len_ = 0;
+   std::move(user_read_callback_).Run(rv);
+@@ -923,8 +969,9 @@ void SSLClientSocketImpl::DoReadCallback(int rv) {
+ void SSLClientSocketImpl::DoWriteCallback(int rv) {
+   // Since Run may result in Write being called, clear |user_write_callback_|
+   // up front.
+-  if (rv > 0)
++  if (rv > 0) {
+     was_ever_used_ = true;
++  }
+   user_write_buf_ = nullptr;
+   user_write_buf_len_ = 0;
+   std::move(user_write_callback_).Run(rv);
+@@ -938,6 +985,9 @@ int SSLClientSocketImpl::DoHandshake() {
+   if (rv <= 0) {
+     int ssl_error = SSL_get_error(ssl_.get(), rv);
+     if (ssl_error == SSL_ERROR_WANT_X509_LOOKUP && !send_client_cert_) {
++      if (ssl_config_.reality_config) {
++        SSL_clear_reality_auth_key(ssl_.get());
++      }
+       return ERR_SSL_CLIENT_AUTH_CERT_NEEDED;
+     }
+     if (ssl_error == SSL_ERROR_WANT_PRIVATE_KEY_OPERATION) {
+@@ -964,6 +1014,9 @@ int SSLClientSocketImpl::DoHandshake() {
+                << ssl_error << ", net_error " << net_error;
+     NetLogOpenSSLError(net_log_, NetLogEventType::SSL_HANDSHAKE_ERROR,
+                        net_error, ssl_error, error_info);
++    if (ssl_config_.reality_config) {
++      SSL_clear_reality_auth_key(ssl_.get());
++    }
+   }
+ 
+   next_handshake_state_ = STATE_HANDSHAKE_COMPLETE;
+@@ -971,8 +1024,12 @@ int SSLClientSocketImpl::DoHandshake() {
+ }
+ 
+ int SSLClientSocketImpl::DoHandshakeComplete(int result) {
+-  if (result < 0)
++  if (result < 0) {
++    if (ssl_config_.reality_config) {
++      SSL_clear_reality_auth_key(ssl_.get());
++    }
+     return result;
++  }
+ 
+   if (in_confirm_handshake_) {
+     next_handshake_state_ = STATE_NONE;
+@@ -993,10 +1050,21 @@ int SSLClientSocketImpl::DoHandshakeComplete(int result) {
+     negotiated_protocol_ = NextProtoFromString(proto);
+   }
+ 
++  if (ssl_config_.reality_config &&
++      (SSL_version(ssl_.get()) != TLS1_3_VERSION ||
++       SSL_session_reused(ssl_.get()) ||
++       SSL_used_hello_retry_request(ssl_.get()) ||
++       SSL_ech_accepted(ssl_.get()) ||
++       negotiated_protocol_ != NextProto::kProtoHTTP2)) {
++    SSL_clear_reality_auth_key(ssl_.get());
++    return ERR_SSL_PROTOCOL_ERROR;
++  }
++
+   RecordNegotiatedProtocol();
+ 
+-  if (!IsRenegotiationAllowed())
++  if (!IsRenegotiationAllowed()) {
+     SSL_set_renegotiate_mode(ssl_.get(), ssl_renegotiate_never);
++  }
+ 
+   uint16_t signature_algorithm = SSL_get_peer_signature_algorithm(ssl_.get());
+   if (signature_algorithm != 0) {
+@@ -1100,6 +1168,9 @@ ssl_verify_result_t SSLClientSocketImpl::VerifyCert() {
+   // could not. This is treated as a fatal SSL-level protocol error rather than
+   // a certificate error. See https://crbug.com/91341.
+   if (!server_cert_) {
++    if (ssl_config_.reality_config) {
++      SSL_clear_reality_auth_key(ssl_.get());
++    }
+     OpenSSLPutNetError(FROM_HERE, ERR_SSL_SERVER_CERT_BAD_FORMAT);
+     return ssl_verify_invalid;
+   }
+@@ -1109,6 +1180,16 @@ ssl_verify_result_t SSLClientSocketImpl::VerifyCert() {
+                                  NetLogX509CertificateList(server_cert_.get()));
+   });
+ 
++  if (ssl_config_.reality_config) {
++    if (!VerifyRealityCertificate()) {
++      OpenSSLPutNetError(FROM_HERE, ERR_CERT_INVALID);
++      return ssl_verify_invalid;
++    }
++    server_cert_verify_result_.Reset();
++    server_cert_verify_result_.verified_cert = server_cert_;
++    return ssl_verify_ok;
++  }
++
+   auto server_trust_anchor_ids = GetServerTrustAnchorIDs();
+   if (!server_trust_anchor_ids.empty()) {
+     net_log_.AddEvent(
+@@ -1192,6 +1273,114 @@ ssl_verify_result_t SSLClientSocketImpl::VerifyCert() {
+   return HandleVerifyResult();
+ }
+ 
++bool SSLClientSocketImpl::VerifyRealityCertificate() {
++  CHECK(ssl_config_.reality_config);
++
++  const bool valid = [&]() {
++    const uint8_t* auth_key = nullptr;
++    size_t auth_key_len = 0;
++    if (!SSL_get0_reality_auth_key(ssl_.get(), &auth_key, &auth_key_len) ||
++        auth_key_len != 32) {
++      return false;
++    }
++
++    const CRYPTO_BUFFER* cert_buffer = server_cert_->cert_buffer();
++    const uint8_t* der = CRYPTO_BUFFER_data(cert_buffer);
++    const size_t der_len = CRYPTO_BUFFER_len(cert_buffer);
++    const uint8_t* parse_pos = der;
++    bssl::UniquePtr<X509> leaf(
++        d2i_X509(nullptr, &parse_pos, base::checked_cast<long>(der_len)));
++    if (!leaf || parse_pos != UNSAFE_BUFFERS(der + der_len) ||
++        X509_get_signature_nid(leaf.get()) != NID_ED25519) {
++      return false;
++    }
++
++    bssl::UniquePtr<EVP_PKEY> leaf_key(X509_get_pubkey(leaf.get()));
++    std::array<uint8_t, 32> leaf_public_key;
++    size_t leaf_public_key_len = leaf_public_key.size();
++    if (!leaf_key || EVP_PKEY_id(leaf_key.get()) != EVP_PKEY_ED25519 ||
++        !EVP_PKEY_get_raw_public_key(leaf_key.get(), leaf_public_key.data(),
++                                     &leaf_public_key_len) ||
++        leaf_public_key_len != leaf_public_key.size()) {
++      return false;
++    }
++
++    const ASN1_BIT_STRING* signature = nullptr;
++    X509_get0_signature(&signature, nullptr, leaf.get());
++    size_t signature_len = 0;
++    if (signature == nullptr ||
++        !ASN1_BIT_STRING_num_bytes(signature, &signature_len) ||
++        signature_len != SHA512_DIGEST_LENGTH) {
++      return false;
++    }
++    const uint8_t* signature_bytes = ASN1_STRING_get0_data(signature);
++
++    std::array<uint8_t, SHA512_DIGEST_LENGTH> expected_signature;
++    unsigned expected_signature_len = 0;
++    if (HMAC(EVP_sha512(), auth_key, auth_key_len, leaf_public_key.data(),
++             leaf_public_key.size(), expected_signature.data(),
++             &expected_signature_len) == nullptr ||
++        expected_signature_len != expected_signature.size() ||
++        CRYPTO_memcmp(expected_signature.data(), signature_bytes,
++                      expected_signature.size()) != 0) {
++      return false;
++    }
++
++    const RealityConfig& reality = *ssl_config_.reality_config;
++    if (reality.mldsa65_verify.empty()) {
++      return true;
++    }
++    if (reality.mldsa65_verify.size() != MLDSA65_PUBLIC_KEY_BYTES ||
++        reality_client_hello_.empty() || reality_server_hello_.empty() ||
++        X509_get_ext_count(leaf.get()) < 1) {
++      return false;
++    }
++
++    const X509_EXTENSION* extension = X509_get_ext(leaf.get(), 0);
++    const ASN1_OCTET_STRING* extension_value =
++        extension == nullptr ? nullptr : X509_EXTENSION_get_data(extension);
++    if (extension_value == nullptr ||
++        ASN1_STRING_length(extension_value) != MLDSA65_SIGNATURE_BYTES) {
++      return false;
++    }
++    const uint8_t* mldsa_signature = ASN1_STRING_get0_data(extension_value);
++
++    std::vector<uint8_t> binding;
++    binding.reserve(leaf_public_key.size() + reality_client_hello_.size() +
++                    reality_server_hello_.size());
++    binding.insert(binding.end(), leaf_public_key.begin(),
++                   leaf_public_key.end());
++    binding.insert(binding.end(), reality_client_hello_.begin(),
++                   reality_client_hello_.end());
++    binding.insert(binding.end(), reality_server_hello_.begin(),
++                   reality_server_hello_.end());
++
++    std::array<uint8_t, SHA512_DIGEST_LENGTH> binding_digest;
++    unsigned binding_digest_len = 0;
++    if (HMAC(EVP_sha512(), auth_key, auth_key_len, binding.data(),
++             binding.size(), binding_digest.data(),
++             &binding_digest_len) == nullptr ||
++        binding_digest_len != binding_digest.size()) {
++      return false;
++    }
++
++    CBS public_key_cbs;
++    CBS_init(&public_key_cbs, reality.mldsa65_verify.data(),
++             reality.mldsa65_verify.size());
++    MLDSA65_public_key public_key;
++    return MLDSA65_parse_public_key(&public_key, &public_key_cbs) &&
++           MLDSA65_verify(&public_key, mldsa_signature, MLDSA65_SIGNATURE_BYTES,
++                          binding_digest.data(), binding_digest.size(),
++                          /*context=*/nullptr,
++                          /*context_len=*/0);
++  }();
++
++  // The key authenticates only this handshake and must not survive
++  // certificate verification, regardless of the result.
++  SSL_clear_reality_auth_key(ssl_.get());
++  return valid;
++}
++
+ void SSLClientSocketImpl::OnVerifyComplete(int result) {
+   cert_verification_result_ = result;
+   // In handshake phase. The parameter to OnHandshakeIOComplete is unused.
+@@ -1203,8 +1392,9 @@ ssl_verify_result_t SSLClientSocketImpl::HandleVerifyResult() {
+   // callback later. The next call to VerifyCertCallback will be a
+   // continuation of the same verification, so leave
+   // cert_verification_result_ as-is.
+-  if (cert_verification_result_ == ERR_IO_PENDING)
++  if (cert_verification_result_ == ERR_IO_PENDING) {
+     return ssl_verify_retry;
++  }
+ 
+   // In BoringSSL's calling convention for asynchronous callbacks,
+   // after a callback returns a non-retry value, the operation has
+@@ -1387,8 +1577,9 @@ int SSLClientSocketImpl::DoPayloadRead(base::span<uint8_t> buf) {
+     // a connection, and instead terminate the TCP connection. This is reported
+     // as ERR_CONNECTION_CLOSED. Because of this, map the unclean shutdown to a
+     // graceful EOF, instead of treating it as an error as it should be.
+-    if (pending_read_error_ == ERR_CONNECTION_CLOSED)
++    if (pending_read_error_ == ERR_CONNECTION_CLOSED) {
+       pending_read_error_ = 0;
++    }
+   }
+ 
+   if (available_buffer.size() < buf.size()) {
+@@ -1399,8 +1590,9 @@ int SSLClientSocketImpl::DoPayloadRead(base::span<uint8_t> buf) {
+     // Do not treat insufficient data as an error to return in the next call to
+     // DoPayloadRead() - instead, let the call fall through to check SSL_read()
+     // again. The transport may have data available by then.
+-    if (pending_read_error_ == ERR_IO_PENDING)
++    if (pending_read_error_ == ERR_IO_PENDING) {
+       pending_read_error_ = kSSLClientSocketNoPendingResult;
++    }
+   } else {
+     // No bytes were returned. Return the pending read error immediately.
+     DCHECK_NE(kSSLClientSocketNoPendingResult, pending_read_error_);
+@@ -1432,8 +1624,9 @@ int SSLClientSocketImpl::DoPayloadWrite() {
+   }
+ 
+   int ssl_error = SSL_get_error(ssl_.get(), rv);
+-  if (ssl_error == SSL_ERROR_WANT_PRIVATE_KEY_OPERATION)
++  if (ssl_error == SSL_ERROR_WANT_PRIVATE_KEY_OPERATION) {
+     return ERR_IO_PENDING;
++  }
+   OpenSSLErrorInfo error_info;
+   int net_error = MapLastOpenSSLError(ssl_error, err_tracer, &error_info);
+ 
+@@ -1527,8 +1720,9 @@ void SSLClientSocketImpl::RetryAllOperations() {
+     OnHandshakeIOComplete(OK);
+   }
+ 
+-  if (!guard.get())
++  if (!guard.get()) {
+     return;
++  }
+ 
+   DoPeek();
+ 
+@@ -1542,17 +1736,21 @@ void SSLClientSocketImpl::RetryAllOperations() {
+     rv_read = OK;
+   }
+ 
+-  if (user_write_buf_)
++  if (user_write_buf_) {
+     rv_write = DoPayloadWrite();
++  }
+ 
+-  if (rv_read != ERR_IO_PENDING)
++  if (rv_read != ERR_IO_PENDING) {
+     DoReadCallback(rv_read);
++  }
+ 
+-  if (!guard.get())
++  if (!guard.get()) {
+     return;
++  }
+ 
+-  if (rv_write != ERR_IO_PENDING)
++  if (rv_write != ERR_IO_PENDING) {
+     DoWriteCallback(rv_write);
++  }
+ }
+ 
+ int SSLClientSocketImpl::ClientCertRequestCallback(SSL* ssl) {
+@@ -1620,8 +1818,9 @@ int SSLClientSocketImpl::ClientCertRequestCallback(SSL* ssl) {
+ }
+ 
+ int SSLClientSocketImpl::NewSessionCallback(SSL_SESSION* session) {
+-  if (!IsCachingEnabled())
++  if (!IsCachingEnabled()) {
+     return 0;
++  }
+ 
+   std::optional<IPAddress> ip_addr;
+   if (SSL_CIPHER_get_kx_nid(SSL_SESSION_get0_cipher(session)) == NID_kx_rsa) {
+@@ -1665,14 +1864,16 @@ bool SSLClientSocketImpl::IsRenegotiationAllowed() const {
+   }
+ 
+   for (NextProto allowed : ssl_config_.renego_allowed_for_protos) {
+-    if (negotiated_protocol_ == allowed)
++    if (negotiated_protocol_ == allowed) {
+       return true;
++    }
+   }
+   return false;
+ }
+ 
+ bool SSLClientSocketImpl::IsCachingEnabled() const {
+-  return context_->ssl_client_session_cache() != nullptr;
++  return !ssl_config_.reality_config &&
++         context_->ssl_client_session_cache() != nullptr;
+ }
+ 
+ ssl_private_key_result_t SSLClientSocketImpl::PrivateKeySignCallback(
+@@ -1711,8 +1912,9 @@ ssl_private_key_result_t SSLClientSocketImpl::PrivateKeyCompleteCallback(
+   DCHECK_NE(kSSLClientSocketNoPendingResult, signature_result_);
+   DCHECK(client_private_key_);
+ 
+-  if (signature_result_ == ERR_IO_PENDING)
++  if (signature_result_ == ERR_IO_PENDING) {
+     return ssl_private_key_retry;
++  }
+   if (signature_result_ != OK) {
+     OpenSSLPutNetError(FROM_HERE, signature_result_);
+     return ssl_private_key_failure;
+@@ -1737,8 +1939,9 @@ void SSLClientSocketImpl::OnPrivateKeyComplete(
+   net_log_.EndEventWithNetErrorCode(NetLogEventType::SSL_PRIVATE_KEY_OP, error);
+ 
+   signature_result_ = error;
+-  if (signature_result_ == OK)
++  if (signature_result_ == OK) {
+     signature_ = signature;
++  }
+ 
+   // During a renegotiation, either Read or Write calls may be blocked on an
+   // asynchronous private key operation.
+@@ -1756,6 +1959,17 @@ void SSLClientSocketImpl::MessageCallback(int is_write,
+                         [&] { return NetLogSSLAlertParams(buf, len); });
+       break;
+     case SSL3_RT_HANDSHAKE:
++      if (ssl_config_.reality_config && len > 0) {
++        const base::span<const uint8_t> message =
++            UNSAFE_BUFFERS(base::span(static_cast<const uint8_t*>(buf), len));
++        if (is_write && message.front() == SSL3_MT_CLIENT_HELLO &&
++            reality_client_hello_.empty()) {
++          reality_client_hello_.assign(message.begin(), message.end());
++        } else if (!is_write && message.front() == SSL3_MT_SERVER_HELLO &&
++                   reality_server_hello_.empty()) {
++          reality_server_hello_.assign(message.begin(), message.end());
++        }
++      }
+       net_log_.AddEvent(
+           is_write ? NetLogEventType::SSL_HANDSHAKE_MESSAGE_SENT
+                    : NetLogEventType::SSL_HANDSHAKE_MESSAGE_RECEIVED,
+diff --git a/src/net/socket/ssl_client_socket_impl.h b/src/net/socket/ssl_client_socket_impl.h
+index ef87745a..d4c2a3ee 100644
+--- a/src/net/socket/ssl_client_socket_impl.h
++++ b/src/net/socket/ssl_client_socket_impl.h
+@@ -157,6 +157,7 @@ class NET_EXPORT_PRIVATE SSLClientSocketImpl
+   // whether an existing session can be resumed.
+   static ssl_verify_result_t VerifyCertCallback(SSL* ssl, uint8_t* out_alert);
+   ssl_verify_result_t VerifyCert();
++  bool VerifyRealityCertificate();
+   ssl_verify_result_t HandleVerifyResult();
+ 
+   // Callback from the SSL layer that indicates the remote server is requesting
+@@ -270,6 +271,12 @@ class NET_EXPORT_PRIVATE SSLClientSocketImpl
+   const HostPortPair host_and_port_;
+   SSLConfig ssl_config_;
+ 
++  // Exact TLS handshake messages used by REALITY's optional ML-DSA binding.
++  // These are populated by BoringSSL's message callback and never shared
++  // between SSL objects.
++  std::vector<uint8_t> reality_client_hello_;
++  std::vector<uint8_t> reality_server_hello_;
++
+   enum State {
+     STATE_NONE,
+     STATE_HANDSHAKE,
+diff --git a/src/net/ssl/ssl_config.h b/src/net/ssl/ssl_config.h
+index a3439e05..8eeb0d87 100644
+--- a/src/net/ssl/ssl_config.h
++++ b/src/net/ssl/ssl_config.h
+@@ -7,10 +7,14 @@
+ 
+ #include <stdint.h>
+ 
++#include <array>
+ #include <optional>
++#include <string>
++#include <vector>
+ 
+ #include "base/containers/flat_map.h"
+ #include "base/memory/scoped_refptr.h"
++#include "net/base/host_port_pair.h"
+ #include "net/base/net_export.h"
+ #include "net/base/network_anonymization_key.h"
+ #include "net/base/privacy_mode.h"
+@@ -23,6 +27,20 @@
+ 
+ namespace net {
+ 
++// Per-connection REALITY client identity. This structure is deliberately
++// copied into SSLConfig instead of being stored on the process-wide SSL_CTX.
++// It is only valid for a single HTTPS proxy origin.
++struct NET_EXPORT RealityConfig {
++  HostPortPair address;
++  std::string server_name;
++  std::array<uint8_t, 32> public_key = {};
++  std::array<uint8_t, 8> short_id = {};
++  std::array<uint8_t, 3> client_version = {26, 3, 27};
++  std::vector<uint8_t> mldsa65_verify;
++
++  friend bool operator==(const RealityConfig&, const RealityConfig&) = default;
++};
++
+ // Supported TLS ProtocolVersion values encoded as uint16_t.
+ enum {
+   SSL_PROTOCOL_VERSION_TLS1_2 = 0x0303,
+@@ -163,6 +181,10 @@ struct NET_EXPORT SSLConfig {
+   // proxy as an endpoint from connections to that same proxy as a proxy.
+   SessionUsage session_usage = SessionUsage::kDestination;
+ 
++  // REALITY authentication for this exact proxy TLS connection. Callers must
++  // set this only together with SessionUsage::kProxy.
++  std::optional<RealityConfig> reality_config;
++
+   // If not nullopt, a list of TLS Trust Anchor IDs in wire format
+   // (https://tlswg.org/tls-trust-anchor-ids/draft-ietf-tls-trust-anchor-ids.html#name-tls-extension),
+   // i.e. a series of non-empty, 8-bit length-prefixed strings. These trust
+diff --git a/src/net/tools/naive/naive_config.cc b/src/net/tools/naive/naive_config.cc
+index fbbd06d1..c53187a1 100644
+--- a/src/net/tools/naive/naive_config.cc
++++ b/src/net/tools/naive/naive_config.cc
+@@ -6,8 +6,10 @@
+ #include <algorithm>
+ #include <iostream>
+ 
++#include "base/base64url.h"
+ #include "base/strings/escape.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
+ #include "base/strings/string_tokenizer.h"
+ #include "net/base/proxy_server.h"
+ #include "net/base/proxy_string_util.h"
+@@ -23,6 +25,36 @@ ProxyServer MyProxyUriToProxyServer(std::string_view uri) {
+   }
+   return ProxyUriToProxyServer(uri, ProxyServer::SCHEME_INVALID);
+ }
++
++bool DecodeBase64UrlFixed(std::string_view encoded,
++                          size_t expected_size,
++                          std::vector<uint8_t>* decoded) {
++  std::optional<std::vector<uint8_t>> value = base::Base64UrlDecode(
++      encoded, base::Base64UrlDecodePolicy::DISALLOW_PADDING);
++  if (!value || value->size() != expected_size) {
++    return false;
++  }
++  *decoded = std::move(*value);
++  return true;
++}
++
++bool ParseClientVersion(std::string_view input,
++                        std::array<uint8_t, 3>* version) {
++  std::vector<std::string_view> components = base::SplitStringPiece(
++      input, ".", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
++  if (components.size() != version->size()) {
++    return false;
++  }
++  for (size_t i = 0; i < components.size(); ++i) {
++    int component = -1;
++    if (!base::StringToInt(components[i], &component) || component < 0 ||
++        component > 255) {
++      return false;
++    }
++    (*version)[i] = static_cast<uint8_t>(component);
++  }
++  return true;
++}
+ }  // namespace
+ 
+ NaiveListenConfig::NaiveListenConfig() = default;
+@@ -317,6 +349,113 @@ bool NaiveConfig::Parse(const base::DictValue& value) {
+     }
+   }
+ 
++  if (const base::Value* v = value.Find("reality")) {
++    const base::DictValue* dict = v->GetIfDict();
++    if (dict == nullptr) {
++      std::cerr << "Invalid reality configuration" << std::endl;
++      return false;
++    }
++
++    const std::string* address = dict->FindString("address");
++    const std::string* server_name = dict->FindString("serverName");
++    const std::string* public_key = dict->FindString("publicKey");
++    const std::string* short_id = dict->FindString("shortId");
++    if (address == nullptr || address->empty() || server_name == nullptr ||
++        server_name->empty() || public_key == nullptr || public_key->empty() ||
++        short_id == nullptr || short_id->empty()) {
++      std::cerr << "REALITY requires address, serverName, publicKey and shortId"
++                << std::endl;
++      return false;
++    }
++
++    RealityConfig parsed;
++    parsed.address = HostPortPair::FromString(*address);
++    GURL physical_url("https://" + parsed.address.ToString() + "/");
++    if (parsed.address.IsEmpty() || parsed.address.host().empty() ||
++        parsed.address.port() == 0 || !physical_url.is_valid() ||
++        physical_url.HostNoBrackets() != parsed.address.host()) {
++      std::cerr << "Invalid REALITY address" << std::endl;
++      return false;
++    }
++
++    GURL sni_url("https://" + *server_name + "/");
++    IPAddress sni_ip;
++    if (!sni_url.is_valid() || sni_url.has_port() ||
++        sni_url.HostNoBrackets().empty() || sni_url.host() != *server_name ||
++        sni_ip.AssignFromIPLiteral(sni_url.HostNoBrackets())) {
++      std::cerr << "REALITY serverName must be a DNS name without a port"
++                << std::endl;
++      return false;
++    }
++    parsed.server_name = sni_url.HostNoBrackets();
++
++    std::vector<uint8_t> decoded;
++    if (!DecodeBase64UrlFixed(*public_key, parsed.public_key.size(),
++                              &decoded)) {
++      std::cerr << "Invalid REALITY publicKey" << std::endl;
++      return false;
++    }
++    std::copy(decoded.begin(), decoded.end(), parsed.public_key.begin());
++
++    decoded.clear();
++    if (short_id->size() < 2 || short_id->size() > 16 ||
++        short_id->size() % 2 != 0 ||
++        !base::HexStringToBytes(*short_id, &decoded) || decoded.empty() ||
++        decoded.size() > parsed.short_id.size()) {
++      std::cerr << "Invalid REALITY shortId" << std::endl;
++      return false;
++    }
++    std::copy(decoded.begin(), decoded.end(), parsed.short_id.begin());
++
++    if (const std::string* client_version = dict->FindString("clientVersion")) {
++      if (!ParseClientVersion(*client_version, &parsed.client_version)) {
++        std::cerr << "Invalid REALITY clientVersion" << std::endl;
++        return false;
++      }
++    } else if (dict->contains("clientVersion")) {
++      std::cerr << "Invalid REALITY clientVersion" << std::endl;
++      return false;
++    }
++
++    if (const std::string* mldsa = dict->FindString("mldsa65Verify")) {
++      constexpr size_t kMLDSA65PublicKeyBytes = 1952;
++      if (mldsa->empty() ||
++          !DecodeBase64UrlFixed(*mldsa, kMLDSA65PublicKeyBytes,
++                                &parsed.mldsa65_verify)) {
++        std::cerr << "Invalid REALITY mldsa65Verify" << std::endl;
++        return false;
++      }
++    } else if (dict->contains("mldsa65Verify")) {
++      std::cerr << "Invalid REALITY mldsa65Verify" << std::endl;
++      return false;
++    }
++
++    if (proxy_chains.size() != 1 || proxy_chains[0].length() != 1) {
++      std::cerr << "REALITY v1 requires exactly one proxy" << std::endl;
++      return false;
++    }
++    const ProxyServer& proxy = proxy_chains[0].GetProxyServer(0);
++    if (!proxy.is_https()) {
++      std::cerr << "REALITY v1 requires an HTTPS proxy" << std::endl;
++      return false;
++    }
++    if (proxy.host_port_pair().host() != parsed.server_name) {
++      std::cerr << "REALITY proxy host must equal serverName" << std::endl;
++      return false;
++    }
++    const url::SchemeHostPort proxy_origin(url::kHttpsScheme,
++                                           proxy.host_port_pair().host(),
++                                           proxy.host_port_pair().port());
++    if (!auth_store.contains(proxy_origin) ||
++        auth_store.at(proxy_origin).username().empty() ||
++        auth_store.at(proxy_origin).password().empty()) {
++      std::cerr << "REALITY v1 requires Basic proxy credentials" << std::endl;
++      return false;
++    }
++
++    reality = std::move(parsed);
++  }
++
+   if (value.contains("no-post-quantum")) {
+     no_post_quantum = true;
+   }
+diff --git a/src/net/tools/naive/naive_config.h b/src/net/tools/naive/naive_config.h
+index 2e5184ea..f4cdb9cb 100644
+--- a/src/net/tools/naive/naive_config.h
++++ b/src/net/tools/naive/naive_config.h
+@@ -20,6 +20,7 @@
+ #include "net/base/ip_address.h"
+ #include "net/base/proxy_chain.h"
+ #include "net/http/http_request_headers.h"
++#include "net/ssl/ssl_config.h"
+ #include "net/tools/naive/naive_protocol.h"
+ #include "url/scheme_host_port.h"
+ 
+@@ -72,6 +73,8 @@ struct NaiveConfig {
+ 
+   std::optional<bool> no_post_quantum;
+ 
++  std::optional<RealityConfig> reality;
++
+   NaiveConfig();
+   NaiveConfig(const NaiveConfig&);
+   ~NaiveConfig();
+diff --git a/src/net/tools/naive/naive_proxy_bin.cc b/src/net/tools/naive/naive_proxy_bin.cc
+index 655a46e3..33b2764a 100644
+--- a/src/net/tools/naive/naive_proxy_bin.cc
++++ b/src/net/tools/naive/naive_proxy_bin.cc
+@@ -215,6 +215,11 @@ std::unique_ptr<URLRequestContext> BuildURLRequestContext(
+       kTypicalWindow * 2;
+   http_network_session_params
+       .http2_settings[spdy::SETTINGS_INITIAL_WINDOW_SIZE] = kTypicalWindow;
++  if (config.reality) {
++    http_network_session_params.reality_config = config.reality;
++    http_network_session_params.enable_quic = false;
++    http_network_session_params.enable_early_data = false;
++  }
+   builder.set_http_network_session_params(http_network_session_params);
+ 
+   builder.set_net_log(net_log);
+diff --git a/src/third_party/boringssl/src/include/openssl/prefix_symbols.h b/src/third_party/boringssl/src/include/openssl/prefix_symbols.h
+index 5b4bace1..5ae0f029 100644
+--- a/src/third_party/boringssl/src/include/openssl/prefix_symbols.h
++++ b/src/third_party/boringssl/src/include/openssl/prefix_symbols.h
+@@ -2143,6 +2143,7 @@
+ #pragma redefine_extname SSL_clear_chain_certs BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_clear_chain_certs)
+ #pragma redefine_extname SSL_clear_mode BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_clear_mode)
+ #pragma redefine_extname SSL_clear_options BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_clear_options)
++#pragma redefine_extname SSL_clear_reality_auth_key BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_clear_reality_auth_key)
+ #pragma redefine_extname SSL_connect BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_connect)
+ #pragma redefine_extname SSL_cutthrough_complete BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_cutthrough_complete)
+ #pragma redefine_extname SSL_do_handshake BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_do_handshake)
+@@ -2173,6 +2174,7 @@
+ #pragma redefine_extname SSL_get0_peer_delegation_algorithms BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_get0_peer_delegation_algorithms)
+ #pragma redefine_extname SSL_get0_peer_rpk BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_get0_peer_rpk)
+ #pragma redefine_extname SSL_get0_peer_verify_algorithms BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_get0_peer_verify_algorithms)
++#pragma redefine_extname SSL_get0_reality_auth_key BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_get0_reality_auth_key)
+ #pragma redefine_extname SSL_get0_selected_credential BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_get0_selected_credential)
+ #pragma redefine_extname SSL_get0_server_requested_CAs BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_get0_server_requested_CAs)
+ #pragma redefine_extname SSL_get0_session_id_context BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_get0_session_id_context)
+@@ -2331,6 +2333,7 @@
+ #pragma redefine_extname SSL_set1_groups_list BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set1_groups_list)
+ #pragma redefine_extname SSL_set1_host BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set1_host)
+ #pragma redefine_extname SSL_set1_param BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set1_param)
++#pragma redefine_extname SSL_set1_reality_config BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set1_reality_config)
+ #pragma redefine_extname SSL_set1_requested_trust_anchors BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set1_requested_trust_anchors)
+ #pragma redefine_extname SSL_set1_server_supported_groups_hint BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set1_server_supported_groups_hint)
+ #pragma redefine_extname SSL_set1_sigalgs BORINGSSL_ADD_USER_LABEL_AND_PREFIX(SSL_set1_sigalgs)
+@@ -5257,6 +5260,7 @@
+ #define SSL_clear_chain_certs BORINGSSL_ADD_PREFIX(SSL_clear_chain_certs)
+ #define SSL_clear_mode BORINGSSL_ADD_PREFIX(SSL_clear_mode)
+ #define SSL_clear_options BORINGSSL_ADD_PREFIX(SSL_clear_options)
++#define SSL_clear_reality_auth_key BORINGSSL_ADD_PREFIX(SSL_clear_reality_auth_key)
+ #define SSL_connect BORINGSSL_ADD_PREFIX(SSL_connect)
+ #define SSL_cutthrough_complete BORINGSSL_ADD_PREFIX(SSL_cutthrough_complete)
+ #define SSL_do_handshake BORINGSSL_ADD_PREFIX(SSL_do_handshake)
+@@ -5287,6 +5291,7 @@
+ #define SSL_get0_peer_delegation_algorithms BORINGSSL_ADD_PREFIX(SSL_get0_peer_delegation_algorithms)
+ #define SSL_get0_peer_rpk BORINGSSL_ADD_PREFIX(SSL_get0_peer_rpk)
+ #define SSL_get0_peer_verify_algorithms BORINGSSL_ADD_PREFIX(SSL_get0_peer_verify_algorithms)
++#define SSL_get0_reality_auth_key BORINGSSL_ADD_PREFIX(SSL_get0_reality_auth_key)
+ #define SSL_get0_selected_credential BORINGSSL_ADD_PREFIX(SSL_get0_selected_credential)
+ #define SSL_get0_server_requested_CAs BORINGSSL_ADD_PREFIX(SSL_get0_server_requested_CAs)
+ #define SSL_get0_session_id_context BORINGSSL_ADD_PREFIX(SSL_get0_session_id_context)
+@@ -5445,6 +5450,7 @@
+ #define SSL_set1_groups_list BORINGSSL_ADD_PREFIX(SSL_set1_groups_list)
+ #define SSL_set1_host BORINGSSL_ADD_PREFIX(SSL_set1_host)
+ #define SSL_set1_param BORINGSSL_ADD_PREFIX(SSL_set1_param)
++#define SSL_set1_reality_config BORINGSSL_ADD_PREFIX(SSL_set1_reality_config)
+ #define SSL_set1_requested_trust_anchors BORINGSSL_ADD_PREFIX(SSL_set1_requested_trust_anchors)
+ #define SSL_set1_server_supported_groups_hint BORINGSSL_ADD_PREFIX(SSL_set1_server_supported_groups_hint)
+ #define SSL_set1_sigalgs BORINGSSL_ADD_PREFIX(SSL_set1_sigalgs)
+diff --git a/src/third_party/boringssl/src/include/openssl/ssl.h b/src/third_party/boringssl/src/include/openssl/ssl.h
+index 0b91e5d3..4f6a0177 100644
+--- a/src/third_party/boringssl/src/include/openssl/ssl.h
++++ b/src/third_party/boringssl/src/include/openssl/ssl.h
+@@ -98,6 +98,24 @@ OPENSSL_EXPORT SSL *SSL_new(SSL_CTX *ctx);
+ // SSL_free releases memory associated with `ssl`.
+ OPENSSL_EXPORT void SSL_free(SSL *ssl);
+ 
++// SSL_set1_reality_config enables REALITY authentication on this connection.
++// The inputs must point to 32, 3, and 8 bytes respectively. Configuration is
++// stored only on `ssl` and is never attached to its shared `SSL_CTX`.
++OPENSSL_EXPORT int SSL_set1_reality_config(SSL *ssl,
++                                           const uint8_t public_key[32],
++                                           const uint8_t client_version[3],
++                                           const uint8_t short_id[8]);
++
++// SSL_get0_reality_auth_key returns the 32-byte authentication key derived
++// while constructing ClientHello. The pointer remains owned by `ssl` and is
++// valid only until `SSL_clear_reality_auth_key` is called.
++OPENSSL_EXPORT int SSL_get0_reality_auth_key(const SSL *ssl,
++                                             const uint8_t **out_key,
++                                             size_t *out_key_len);
++
++// SSL_clear_reality_auth_key securely erases the derived authentication key.
++OPENSSL_EXPORT void SSL_clear_reality_auth_key(SSL *ssl);
++
+ // SSL_get_SSL_CTX returns the `SSL_CTX` associated with `ssl`. If
+ // `SSL_set_SSL_CTX` is called, it returns the new `SSL_CTX`, not the initial
+ // one.
+diff --git a/src/third_party/boringssl/src/ssl/extensions.cc b/src/third_party/boringssl/src/ssl/extensions.cc
+index 3697e7ab..b831eb51 100644
+--- a/src/third_party/boringssl/src/ssl/extensions.cc
++++ b/src/third_party/boringssl/src/ssl/extensions.cc
+@@ -357,7 +357,14 @@ bool tls12_check_peer_sigalg(const SSL_HANDSHAKE *hs, uint8_t *out_alert,
+   // The peer must have selected an algorithm that is consistent with its public
+   // key, the TLS version, and what we advertised.
+   Span<const uint16_t> sigalgs = tls12_get_verify_sigalgs(hs);
+-  if (std::find(sigalgs.begin(), sigalgs.end(), sigalg) == sigalgs.end() ||
++  // Chrome 150 does not advertise Ed25519, while a REALITY server's ephemeral
++  // authentication certificate and CertificateVerify are always Ed25519. Keep
++  // the native ClientHello intact and permit that one algorithm only on the
++  // per-SSL REALITY path. The signature is still checked normally below.
++  const bool reality_ed25519 =
++      hs->config->reality_enabled && sigalg == SSL_SIGN_ED25519;
++  if ((!reality_ed25519 &&
++       std::find(sigalgs.begin(), sigalgs.end(), sigalg) == sigalgs.end()) ||
+       !ssl_pkey_supports_algorithm(hs->ssl, pkey, sigalg, /*is_verify=*/true)) {
+     OPENSSL_PUT_ERROR(SSL, SSL_R_WRONG_SIGNATURE_TYPE);
+     *out_alert = SSL_AD_ILLEGAL_PARAMETER;
+diff --git a/src/third_party/boringssl/src/ssl/handshake_client.cc b/src/third_party/boringssl/src/ssl/handshake_client.cc
+index 7ab6d2c5..735af6e3 100644
+--- a/src/third_party/boringssl/src/ssl/handshake_client.cc
++++ b/src/third_party/boringssl/src/ssl/handshake_client.cc
+@@ -30,6 +30,7 @@
+ #include <openssl/ecdsa.h>
+ #include <openssl/err.h>
+ #include <openssl/evp.h>
++#include <openssl/hkdf.h>
+ #include <openssl/hpke.h>
+ #include <openssl/md5.h>
+ #include <openssl/mem.h>
+@@ -216,6 +217,108 @@ bool ssl_write_client_hello_without_extensions(const SSL_HANDSHAKE *hs,
+   return true;
+ }
+ 
++static bool ssl_add_reality_authentication(SSL_HANDSHAKE *hs,
++                                           Array<uint8_t> *msg) {
++  SSL_CONFIG *const config = hs->config;
++  SSL *const ssl = hs->ssl;
++  if (!config->reality_enabled) {
++    return true;
++  }
++
++  OPENSSL_cleanse(config->reality_auth_key, sizeof(config->reality_auth_key));
++  config->reality_auth_key_valid = false;
++
++  // REALITY v1 only permits a fresh, unencrypted TLS 1.3 ClientHello. With no
++  // PSK binders, replacing the compatibility Session ID cannot invalidate any
++  // other field in the message.
++  if (SSL_is_dtls(ssl) || SSL_is_quic(ssl) || hs->selected_ech_config ||
++      !hs->pre_shared_keys.empty() || hs->session_id.size() != 32 ||
++      msg->size() < 71 || (*msg)[0] != SSL3_MT_CLIENT_HELLO ||
++      (*msg)[38] != 32) {
++    OPENSSL_PUT_ERROR(SSL, ERR_R_INTERNAL_ERROR);
++    return false;
++  }
++
++  SSLKeyShare *key_share = nullptr;
++  // Prefer a native X25519 share even if the hybrid share appears earlier in
++  // Chrome's key-share list. This matches current REALITY selection order.
++  for (const auto &candidate : hs->key_shares) {
++    if (candidate->GroupID() == SSL_GROUP_X25519) {
++      key_share = candidate.get();
++      break;
++    }
++  }
++  if (key_share == nullptr) {
++    for (const auto &candidate : hs->key_shares) {
++      if (candidate->GroupID() == SSL_GROUP_X25519_MLKEM768) {
++        key_share = candidate.get();
++        break;
++      }
++    }
++  }
++
++  Array<uint8_t> shared_secret;
++  if (key_share == nullptr ||
++      !key_share->RealityX25519(&shared_secret,
++                                Span(config->reality_public_key)) ||
++      shared_secret.size() != 32) {
++    if (!shared_secret.empty()) {
++      OPENSSL_cleanse(shared_secret.data(), shared_secret.size());
++    }
++    OPENSSL_PUT_ERROR(SSL, ERR_R_INTERNAL_ERROR);
++    return false;
++  }
++  if (!HKDF(config->reality_auth_key, sizeof(config->reality_auth_key),
++            EVP_sha256(), shared_secret.data(), shared_secret.size(),
++            ssl->s3->client_random, 20,
++            reinterpret_cast<const uint8_t *>("REALITY"), 7)) {
++    OPENSSL_cleanse(config->reality_auth_key, sizeof(config->reality_auth_key));
++    OPENSSL_cleanse(shared_secret.data(), shared_secret.size());
++    OPENSSL_PUT_ERROR(SSL, ERR_R_INTERNAL_ERROR);
++    return false;
++  }
++
++  uint8_t plaintext[16] = {0};
++  OPENSSL_memcpy(plaintext, config->reality_client_version, 3);
++  const uint32_t now =
++      static_cast<uint32_t>(ssl_ctx_get_current_time(ssl->ctx.get()).tv_sec);
++  plaintext[4] = static_cast<uint8_t>(now >> 24);
++  plaintext[5] = static_cast<uint8_t>(now >> 16);
++  plaintext[6] = static_cast<uint8_t>(now >> 8);
++  plaintext[7] = static_cast<uint8_t>(now);
++  OPENSSL_memcpy(plaintext + 8, config->reality_short_id, 8);
++
++  // Xray authenticates the complete handshake message while Session ID is all
++  // zeroes. The output is 16 bytes of ciphertext followed by the GCM tag.
++  uint8_t sealed[32];
++  size_t sealed_len = 0;
++  OPENSSL_memset(msg->data() + 39, 0, 32);
++  ScopedEVP_AEAD_CTX aead;
++  if (!EVP_AEAD_CTX_init(aead.get(), EVP_aead_aes_256_gcm(),
++                         config->reality_auth_key,
++                         sizeof(config->reality_auth_key),
++                         EVP_AEAD_DEFAULT_TAG_LENGTH, nullptr) ||
++      !EVP_AEAD_CTX_seal(aead.get(), sealed, &sealed_len, sizeof(sealed),
++                         ssl->s3->client_random + 20, 12, plaintext,
++                         sizeof(plaintext), msg->data(), msg->size()) ||
++      sealed_len != sizeof(sealed)) {
++    OPENSSL_cleanse(config->reality_auth_key, sizeof(config->reality_auth_key));
++    OPENSSL_cleanse(shared_secret.data(), shared_secret.size());
++    OPENSSL_cleanse(plaintext, sizeof(plaintext));
++    OPENSSL_cleanse(sealed, sizeof(sealed));
++    OPENSSL_PUT_ERROR(SSL, ERR_R_INTERNAL_ERROR);
++    return false;
++  }
++
++  hs->session_id.CopyFrom(Span(sealed));
++  OPENSSL_memcpy(msg->data() + 39, sealed, sizeof(sealed));
++  OPENSSL_cleanse(shared_secret.data(), shared_secret.size());
++  OPENSSL_cleanse(plaintext, sizeof(plaintext));
++  OPENSSL_cleanse(sealed, sizeof(sealed));
++  config->reality_auth_key_valid = true;
++  return true;
++}
++
+ bool ssl_add_client_hello(SSL_HANDSHAKE *hs) {
+   SSL *const ssl = hs->ssl;
+   ScopedCBB cbb;
+@@ -228,7 +331,8 @@ bool ssl_add_client_hello(SSL_HANDSHAKE *hs) {
+       !ssl_write_client_hello_without_extensions(hs, &body, type,
+                                                  /*empty_session_id=*/false) ||
+       !ssl_add_clienthello_tlsext(hs, &body, /*out_encoded=*/nullptr, type) ||
+-      !ssl->method->finish_message(ssl, cbb.get(), &msg)) {
++      !ssl->method->finish_message(ssl, cbb.get(), &msg) ||
++      !ssl_add_reality_authentication(hs, &msg)) {
+     return false;
+   }
+ 
+diff --git a/src/third_party/boringssl/src/ssl/internal.h b/src/third_party/boringssl/src/ssl/internal.h
+index 85dde3e8..23e17dad 100644
+--- a/src/third_party/boringssl/src/ssl/internal.h
++++ b/src/third_party/boringssl/src/ssl/internal.h
+@@ -895,6 +895,14 @@ class SSLKeyShare {
+   virtual bool Decap(Array<uint8_t> *out_secret, uint8_t *out_alert,
+                      Span<const uint8_t> ciphertext) = 0;
+ 
++  // RealityX25519 derives an X25519 shared secret with |peer_key| when this
++  // key share contains an X25519 component. It is deliberately separate from
++  // Decap so hybrid TLS key shares retain their native KEM behavior.
++  virtual bool RealityX25519(Array<uint8_t> *out_secret,
++                             Span<const uint8_t> peer_key) {
++    return false;
++  }
++
+   // SerializePrivateKey writes the private key to |out|, returning true if
+   // successful and false otherwise. It should be called after |Generate|.
+   virtual bool SerializePrivateKey(CBB *out) { return false; }
+@@ -3470,6 +3478,14 @@ struct SSL_CONFIG {
+   // EncryptedExtensions message of a TLS 1.3 connection.
+   std::optional<uint16_t> server_padding_request;
+ 
++  // REALITY is opt-in, per SSL, and is never inherited from SSL_CTX. The
++  // authentication key only lives until the application verifies the peer
++  // certificate and calls SSL_clear_reality_auth_key.
++  uint8_t reality_public_key[32] = {0};
++  uint8_t reality_client_version[3] = {0};
++  uint8_t reality_short_id[8] = {0};
++  uint8_t reality_auth_key[32] = {0};
++
+   // verify_mode is a bitmask of |SSL_VERIFY_*| values.
+   uint8_t verify_mode = SSL_VERIFY_NONE;
+ 
+@@ -3548,6 +3564,9 @@ struct SSL_CONFIG {
+   // server_padding_enabled is true iff the server is willing to send additional
+   // padding to clients that request it through the server padding extension.
+   bool server_padding_enabled : 1;
++
++  bool reality_enabled : 1;
++  bool reality_auth_key_valid : 1;
+ };
+ 
+ // From RFC 8446, used in determining PSK modes.
+diff --git a/src/third_party/boringssl/src/ssl/ssl_key_share.cc b/src/third_party/boringssl/src/ssl/ssl_key_share.cc
+index d155b552..0c62528d 100644
+--- a/src/third_party/boringssl/src/ssl/ssl_key_share.cc
++++ b/src/third_party/boringssl/src/ssl/ssl_key_share.cc
+@@ -177,6 +177,18 @@ class X25519KeyShare : public SSLKeyShare {
+     return true;
+   }
+ 
++  bool RealityX25519(Array<uint8_t> *out_secret,
++                     Span<const uint8_t> peer_key) override {
++    Array<uint8_t> secret;
++    if (peer_key.size() != X25519_SHARED_KEY_LEN ||
++        !secret.InitForOverwrite(X25519_SHARED_KEY_LEN) ||
++        !X25519(secret.data(), private_key_, peer_key.data())) {
++      return false;
++    }
++    *out_secret = std::move(secret);
++    return true;
++  }
++
+   bool SerializePrivateKey(CBB *out) override {
+     return CBB_add_bytes(out, private_key_, sizeof(private_key_));
+   }
+@@ -370,6 +382,18 @@ class X25519MLKEM768KeyShare : public SSLKeyShare {
+     return true;
+   }
+ 
++  bool RealityX25519(Array<uint8_t> *out_secret,
++                     Span<const uint8_t> peer_key) override {
++    Array<uint8_t> secret;
++    if (peer_key.size() != X25519_SHARED_KEY_LEN ||
++        !secret.InitForOverwrite(X25519_SHARED_KEY_LEN) ||
++        !X25519(secret.data(), x25519_private_key_, peer_key.data())) {
++      return false;
++    }
++    *out_secret = std::move(secret);
++    return true;
++  }
++
+  private:
+   uint8_t x25519_private_key_[32];
+   MLKEM768_private_key mlkem_private_key_;
+diff --git a/src/third_party/boringssl/src/ssl/ssl_lib.cc b/src/third_party/boringssl/src/ssl/ssl_lib.cc
+index 491c717d..4a08cabf 100644
+--- a/src/third_party/boringssl/src/ssl/ssl_lib.cc
++++ b/src/third_party/boringssl/src/ssl/ssl_lib.cc
+@@ -575,6 +575,45 @@ SSL *SSL_new(SSL_CTX *ctx) {
+   return ssl.release();
+ }
+ 
++int SSL_set1_reality_config(SSL *ssl, const uint8_t public_key[32],
++                            const uint8_t client_version[3],
++                            const uint8_t short_id[8]) {
++  if (ssl == nullptr || ssl->config == nullptr || public_key == nullptr ||
++      client_version == nullptr || short_id == nullptr || ssl->server ||
++      SSL_is_dtls(ssl) || SSL_is_quic(ssl)) {
++    return 0;
++  }
++  OPENSSL_memcpy(ssl->config->reality_public_key, public_key, 32);
++  OPENSSL_memcpy(ssl->config->reality_client_version, client_version, 3);
++  OPENSSL_memcpy(ssl->config->reality_short_id, short_id, 8);
++  OPENSSL_cleanse(ssl->config->reality_auth_key,
++                  sizeof(ssl->config->reality_auth_key));
++  ssl->config->reality_auth_key_valid = false;
++  ssl->config->reality_enabled = true;
++  return 1;
++}
++
++int SSL_get0_reality_auth_key(const SSL *ssl, const uint8_t **out_key,
++                              size_t *out_key_len) {
++  if (ssl == nullptr || ssl->config == nullptr || out_key == nullptr ||
++      out_key_len == nullptr || !ssl->config->reality_enabled ||
++      !ssl->config->reality_auth_key_valid) {
++    return 0;
++  }
++  *out_key = ssl->config->reality_auth_key;
++  *out_key_len = sizeof(ssl->config->reality_auth_key);
++  return 1;
++}
++
++void SSL_clear_reality_auth_key(SSL *ssl) {
++  if (ssl == nullptr || ssl->config == nullptr) {
++    return;
++  }
++  OPENSSL_cleanse(ssl->config->reality_auth_key,
++                  sizeof(ssl->config->reality_auth_key));
++  ssl->config->reality_auth_key_valid = false;
++}
++
+ SSL_CONFIG::SSL_CONFIG(SSL *ssl_arg)
+     : ssl(ssl_arg),
+       ech_grease_enabled(false),
+@@ -589,11 +628,14 @@ SSL_CONFIG::SSL_CONFIG(SSL *ssl_arg)
+       quic_use_legacy_codepoint(false),
+       permute_extensions(false),
+       alps_use_new_codepoint(true),
+-      server_padding_enabled(false) {
++      server_padding_enabled(false),
++      reality_enabled(false),
++      reality_auth_key_valid(false) {
+   assert(ssl);
+ }
+ 
+ SSL_CONFIG::~SSL_CONFIG() {
++  OPENSSL_cleanse(reality_auth_key, sizeof(reality_auth_key));
+   if (ssl->ctx != nullptr) {
+     ssl->ctx->x509_method->ssl_config_free(this);
+   }
+diff --git a/src/third_party/boringssl/src/ssl/tls13_client.cc b/src/third_party/boringssl/src/ssl/tls13_client.cc
+index c92bb275..5b75c9b9 100644
+--- a/src/third_party/boringssl/src/ssl/tls13_client.cc
++++ b/src/third_party/boringssl/src/ssl/tls13_client.cc
+@@ -221,6 +221,14 @@ static enum ssl_hs_wait_t do_read_hello_retry_request(SSL_HANDSHAKE *hs) {
+   hs->new_cipher = cipher;
+ 
+   const bool is_hrr = is_hello_retry_request(server_hello);
++  if (is_hrr && hs->config->reality_enabled) {
++    // REALITY binds its authentication tag to the first ClientHello and does
++    // not define a second authenticated ClientHello after an HRR. Fail before
++    // updating the transcript or generating any follow-up handshake bytes.
++    OPENSSL_PUT_ERROR(SSL, SSL_R_UNEXPECTED_MESSAGE);
++    ssl_send_alert(ssl, SSL3_AL_FATAL, SSL_AD_ILLEGAL_PARAMETER);
++    return ssl_hs_error;
++  }
+   if (!hs->transcript.InitHash(ssl_protocol_version(ssl), hs->new_cipher) ||
+       (is_hrr && !hs->transcript.UpdateForHelloRetryRequest())) {
+     return ssl_hs_error;
+-- 
+2.49.0.windows.1
+
