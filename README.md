@@ -50,6 +50,10 @@ in the server's `serverNames`, and the cover `dest` must be suitable for that
 SNI. NAT installations may use a public mapped port other than 443 as long as
 it is forwarded to the Xray inbound port.
 
+Keep `maxTimeDiff` enabled on the server (the example uses 60000 milliseconds).
+The native Naive inbound applies that value when it is omitted so a captured
+REALITY ClientHello cannot be replayed indefinitely.
+
 ## Build from source patches
 
 ### 1. Get the patch repository

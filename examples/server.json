@@ -25,6 +25,7 @@
             "example.com"
           ],
           "privateKey": "<raw-url-base64-x25519-private-key>",
+          "maxTimeDiff": 60000,
           "shortIds": [
             "0123456789abcdef"
           ],
@@ -42,4 +43,3 @@
     }
   ]
 }
-

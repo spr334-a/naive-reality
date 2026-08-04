@@ -1,22 +1,22 @@
-From 29d6619ca1d63392c557224dfb93f36f847a2d11 Mon Sep 17 00:00:00 2001
+From 543aea7ad5ac2c9e14f6c95031e30fea1699ba64 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Sun, 12 Jul 2026 14:40:42 +0800
 Subject: [PATCH] feat: add native Naive H2 REALITY inbound
 
 ---
  go.mod                                        |    2 +
- infra/conf/naive.go                           |   49 +
- infra/conf/naive_test.go                      |   89 +
+ infra/conf/naive.go                           |   53 +
+ infra/conf/naive_test.go                      |  109 +
  infra/conf/transport_internet.go              |   13 +
- infra/conf/xray.go                            |   17 +
+ infra/conf/xray.go                            |   36 +
  main/distro/all/all.go                        |    1 +
  proxy/naive/config.pb.go                      |  160 ++
  proxy/naive/config.proto                      |   17 +
- proxy/naive/cover.go                          |  125 ++
- proxy/naive/padding.go                        |  118 +
- proxy/naive/padding_test.go                   |   55 +
- proxy/naive/server.go                         |  303 +++
- proxy/naive/server_test.go                    |  385 ++++
+ proxy/naive/cover.go                          |  131 ++
+ proxy/naive/padding.go                        |  132 ++
+ proxy/naive/padding_test.go                   |   82 +
+ proxy/naive/server.go                         |  360 +++
+ proxy/naive/server_test.go                    |  587 +++++
  third_party/reality/LICENSE                   |  375 ++++
  third_party/reality/LICENSE-Go                |   27 +
  third_party/reality/README.en.md              |  135 ++
@@ -57,7 +57,7 @@ Subject: [PATCH] feat: add native Naive H2 REALITY inbound
  transport/internet/reality/config.proto       |    1 +
  transport/internet/reality/reality.go         |   14 +
  transport/internet/tcp/hub.go                 |   12 +
- 53 files changed, 17863 insertions(+), 3 deletions(-)
+ 53 files changed, 18212 insertions(+), 3 deletions(-)
  create mode 100644 infra/conf/naive.go
  create mode 100644 infra/conf/naive_test.go
  create mode 100644 proxy/naive/config.pb.go
@@ -118,17 +118,21 @@ index 88932cf0..d1b395b9 100644
  	github.com/davecgh/go-spew v1.1.1 // indirect
 diff --git a/infra/conf/naive.go b/infra/conf/naive.go
 new file mode 100644
-index 00000000..410f8856
+index 00000000..fc50d130
 --- /dev/null
 +++ b/infra/conf/naive.go
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,53 @@
 +package conf
 +
 +import (
++	"strings"
++
 +	"github.com/xtls/xray-core/common/errors"
 +	"github.com/xtls/xray-core/proxy/naive"
 +	"google.golang.org/protobuf/proto"
 +)
++
++const defaultNaiveMaxTimeDiff = 60_000
 +
 +// NaiveServerConfig is the JSON representation of the native Naive HTTP/2
 +// inbound. The cover destination and SNI allow-list deliberately come from
@@ -161,8 +165,8 @@ index 00000000..410f8856
 +		ServerNames: append([]string(nil), c.serverNames...),
 +	}
 +	for _, account := range c.Accounts {
-+		if account == nil || account.Username == "" || account.Password == "" {
-+			return nil, errors.New("Naive inbound account user and pass must not be empty")
++		if account == nil || account.Username == "" || account.Password == "" || strings.Contains(account.Username, ":") {
++			return nil, errors.New("Naive inbound account user/pass must not be empty and user must not contain ':'")
 +		}
 +		if _, found := config.Accounts[account.Username]; found {
 +			return nil, errors.New("duplicate Naive inbound account: ", account.Username)
@@ -173,10 +177,10 @@ index 00000000..410f8856
 +}
 diff --git a/infra/conf/naive_test.go b/infra/conf/naive_test.go
 new file mode 100644
-index 00000000..4e11a96f
+index 00000000..bba5570f
 --- /dev/null
 +++ b/infra/conf/naive_test.go
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,109 @@
 +package conf
 +
 +import (
@@ -219,7 +223,8 @@ index 00000000..4e11a96f
 +}
 +
 +func TestNaiveInboundInjectsRealityCover(t *testing.T) {
-+	built, err := parseNaiveInbound(t, `["h2"]`).Build()
++	inbound := parseNaiveInbound(t, `["h2"]`)
++	built, err := inbound.Build()
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -239,6 +244,25 @@ index 00000000..4e11a96f
 +	}
 +	if len(config.ServerNames) != 1 || config.ServerNames[0] != "www.microsoft.com" {
 +		t.Fatalf("server names %q", config.ServerNames)
++	}
++	if got := inbound.StreamSetting.REALITYSettings.MaxTimeDiff; got != defaultNaiveMaxTimeDiff {
++		t.Fatalf("default maxTimeDiff=%d, want %d", got, defaultNaiveMaxTimeDiff)
++	}
++}
++
++func TestNaiveInboundRejectsColonInUsername(t *testing.T) {
++	config := &NaiveServerConfig{Accounts: []*HTTPAccount{{Username: "user:name", Password: "pass"}}}
++	config.configureReality("www.microsoft.com:443", []string{"www.microsoft.com"})
++	if _, err := config.Build(); err == nil {
++		t.Fatal("username containing ':' was accepted")
++	}
++}
++
++func TestNaiveInboundRejectsTCPHeader(t *testing.T) {
++	inbound := parseNaiveInbound(t, `["h2"]`)
++	inbound.StreamSetting.TCPSettings = &TCPConfig{HeaderConfig: json.RawMessage(`{"type":"http"}`)}
++	if _, err := inbound.Build(); err == nil || !strings.Contains(err.Error(), "does not support tcpSettings.header") {
++		t.Fatalf("got error %v", err)
 +	}
 +}
 +
@@ -319,7 +343,7 @@ index a6052ff9..1401e3c3 100644
  }
  
 diff --git a/infra/conf/xray.go b/infra/conf/xray.go
-index c8ff1627..eda54062 100644
+index c8ff1627..9d45ca14 100644
 --- a/infra/conf/xray.go
 +++ b/infra/conf/xray.go
 @@ -22,6 +22,7 @@ var (
@@ -330,7 +354,21 @@ index c8ff1627..eda54062 100644
  		"shadowsocks":   func() interface{} { return new(ShadowsocksServerConfig) },
  		"mixed":         func() interface{} { return new(SocksServerConfig) },
  		"socks":         func() interface{} { return new(SocksServerConfig) },
-@@ -194,6 +195,22 @@ func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
+@@ -168,6 +169,13 @@ func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
+ 	}
+ 
+ 	if c.StreamSetting != nil {
++		if strings.EqualFold(c.Protocol, "naive") && c.StreamSetting.REALITYSettings != nil &&
++			c.StreamSetting.REALITYSettings.MaxTimeDiff == 0 {
++			// REALITY treats zero as "no freshness check". Native Naive is a
++			// long-lived public proxy endpoint, so do not leave captured
++			// ClientHellos replayable indefinitely when the field is omitted.
++			c.StreamSetting.REALITYSettings.MaxTimeDiff = defaultNaiveMaxTimeDiff
++		}
+ 		ss, err := c.StreamSetting.Build()
+ 		if err != nil {
+ 			return nil, err
+@@ -194,6 +202,34 @@ func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
  	if err != nil {
  		return nil, errors.New("failed to load inbound detour config for protocol ", c.Protocol).Base(err)
  	}
@@ -347,6 +385,18 @@ index c8ff1627..eda54062 100644
 +		}
 +		if realitySettings.Type != "tcp" || realitySettings.normalizedDest == "" {
 +			return nil, errors.New("Naive inbound requires a TCP REALITY target")
++		}
++		for _, tcpSettings := range []*TCPConfig{c.StreamSetting.RAWSettings, c.StreamSetting.TCPSettings} {
++			if tcpSettings == nil || len(tcpSettings.HeaderConfig) == 0 {
++				continue
++			}
++			var header struct {
++				Type string `json:"type"`
++			}
++			if err := json.Unmarshal(tcpSettings.HeaderConfig, &header); err == nil &&
++				header.Type != "" && !strings.EqualFold(header.Type, "none") {
++				return nil, errors.New("Naive inbound does not support tcpSettings.header")
++			}
 +		}
 +		naiveConfig.configureReality(realitySettings.normalizedDest, realitySettings.ServerNames)
 +	}
@@ -556,10 +606,10 @@ index 00000000..628d99e5
 +}
 diff --git a/proxy/naive/cover.go b/proxy/naive/cover.go
 new file mode 100644
-index 00000000..e16570be
+index 00000000..cb90d669
 --- /dev/null
 +++ b/proxy/naive/cover.go
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,131 @@
 +package naive
 +
 +import (
@@ -595,6 +645,11 @@ index 00000000..e16570be
 +}
 +
 +func removeHopByHop(header http.Header) {
++	for _, connection := range header.Values("Connection") {
++		for _, name := range strings.Split(connection, ",") {
++			header.Del(strings.TrimSpace(name))
++		}
++	}
 +	for _, name := range hopByHopHeaders {
 +		header.Del(name)
 +	}
@@ -607,9 +662,11 @@ index 00000000..e16570be
 +	}
 +	transport := &http.Transport{
 +		Proxy:                 nil,
++		DisableCompression:    true,
 +		ForceAttemptHTTP2:     true,
 +		MaxIdleConns:          8,
 +		MaxIdleConnsPerHost:   2,
++		MaxConnsPerHost:       8,
 +		IdleConnTimeout:       90 * time.Second,
 +		TLSHandshakeTimeout:   10 * time.Second,
 +		ResponseHeaderTimeout: 15 * time.Second,
@@ -639,14 +696,6 @@ index 00000000..e16570be
 +}
 +
 +func (h *connectionHandler) serveCover(w http.ResponseWriter, r *http.Request) {
-+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-+		w.WriteHeader(http.StatusMethodNotAllowed)
-+		return
-+	}
-+	if canonicalHost(r.Host) != h.serverName {
-+		w.WriteHeader(http.StatusMisdirectedRequest)
-+		return
-+	}
 +	client := h.server.coverClients[h.serverName]
 +	if client == nil {
 +		w.WriteHeader(http.StatusBadGateway)
@@ -657,14 +706,17 @@ index 00000000..e16570be
 +	out.RequestURI = ""
 +	out.URL.Scheme = "https"
 +	out.URL.Host = h.serverName
-+	out.Host = h.serverName
++	out.Host = r.Host
 +	out.Header = r.Header.Clone()
 +	removeHopByHop(out.Header)
 +	out.Header.Del("Padding")
 +	out.Header.Del("Padding-Type-Request")
 +	out.Header.Del("Fastopen")
-+	out.Body = nil
-+	out.ContentLength = 0
++	if _, present := out.Header["User-Agent"]; !present {
++		// Prevent net/http from injecting its Go-specific default. An absent
++		// browser header must remain absent at the cover origin.
++		out.Header["User-Agent"] = []string{""}
++	}
 +
 +	response, err := client.Do(out)
 +	if err != nil {
@@ -683,14 +735,18 @@ index 00000000..e16570be
 +	if r.Method == http.MethodHead {
 +		return
 +	}
-+	_, _ = io.Copy(w, response.Body)
++	if _, err := io.Copy(w, response.Body); err != nil {
++		// Abort the HTTP/2 stream rather than sending a clean END_STREAM after a
++		// body shorter than the already-forwarded Content-Length.
++		panic(http.ErrAbortHandler)
++	}
 +}
 diff --git a/proxy/naive/padding.go b/proxy/naive/padding.go
 new file mode 100644
-index 00000000..1dec33c6
+index 00000000..9f1acedb
 --- /dev/null
 +++ b/proxy/naive/padding.go
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,132 @@
 +package naive
 +
 +import (
@@ -719,15 +775,29 @@ index 00000000..1dec33c6
 +	return b[0]
 +}
 +
++func randomByteBelow(limit int) byte {
++	threshold := 256 - 256%limit
++	for {
++		value := randomByte()
++		if int(value) < threshold {
++			return value % byte(limit)
++		}
++	}
++}
++
 +func responsePadding() string {
-+	const nonHuffman = "!#$()+<>?@[]^`{}"
-+	length := 30 + int(randomByte()&31)
++	// This is the exact 16-symbol HPACK non-indexed alphabet and filler used by
++	// NaiveProxy's FillNonindexHeaderValue. Keep the inclusive 30..62 range in
++	// sync with HttpProxyServerSocket::DoHeaderWrite.
++	const nonHuffman = `!"#$&'()*+,;<>?@`
++	const filler = 'X'
++	length := 30 + int(randomByteBelow(33))
 +	out := make([]byte, length)
 +	for i := 0; i < 16; i++ {
 +		out[i] = nonHuffman[int(randomByte()&15)]
 +	}
 +	for i := 16; i < len(out); i++ {
-+		out[i] = '~'
++		out[i] = filler
 +	}
 +	return string(out)
 +}
@@ -811,10 +881,10 @@ index 00000000..1dec33c6
 +}
 diff --git a/proxy/naive/padding_test.go b/proxy/naive/padding_test.go
 new file mode 100644
-index 00000000..7c56acb3
+index 00000000..7ff930a4
 --- /dev/null
 +++ b/proxy/naive/padding_test.go
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,82 @@
 +package naive
 +
 +import (
@@ -856,26 +926,53 @@ index 00000000..7c56acb3
 +	}
 +}
 +
++func TestPaddingDecodesNaiveProxyWireFixture(t *testing.T) {
++	// Eight reference PaddedFrame values followed by the unframed tail. Each
++	// frame is: uint16 big-endian payload length, uint8 padding length, payload,
++	// zero padding -- the exact layout used by NaivePaddingFramer.
++	fixture := []byte{
++		0, 1, 0, 'A',
++		0, 1, 1, 'B', 0,
++		0, 1, 2, 'C', 0, 0,
++		0, 1, 3, 'D', 0, 0, 0,
++		0, 1, 0, 'E',
++		0, 1, 1, 'F', 0,
++		0, 1, 2, 'G', 0, 0,
++		0, 1, 3, 'H', 0, 0, 0,
++		't', 'a', 'i', 'l',
++	}
++	var decoded bytes.Buffer
++	if err := copyPadded(&decoded, bytes.NewReader(fixture), paddingRemove); err != nil {
++		t.Fatal(err)
++	}
++	if got, want := decoded.String(), "ABCDEFGHtail"; got != want {
++		t.Fatalf("decoded %q, want %q", got, want)
++	}
++}
++
 +func TestResponsePaddingShape(t *testing.T) {
-+	const alphabet = "!#$()+<>?@[]^`{}~"
++	const alphabet = `!"#$&'()*+,;<>?@`
 +	for i := 0; i < 128; i++ {
 +		padding := responsePadding()
-+		if len(padding) < 30 || len(padding) > 61 {
-+			t.Fatalf("padding length %d outside [30, 61]", len(padding))
++		if len(padding) < 30 || len(padding) > 62 {
++			t.Fatalf("padding length %d outside [30, 62]", len(padding))
 +		}
-+		for _, char := range padding {
++		for _, char := range padding[:16] {
 +			if !strings.ContainsRune(alphabet, char) {
 +				t.Fatalf("unexpected padding character %q", char)
 +			}
++		}
++		if strings.Trim(padding[16:], "X") != "" {
++			t.Fatalf("unexpected filler in %q", padding[16:])
 +		}
 +	}
 +}
 diff --git a/proxy/naive/server.go b/proxy/naive/server.go
 new file mode 100644
-index 00000000..eee3ffb6
+index 00000000..4257e3db
 --- /dev/null
 +++ b/proxy/naive/server.go
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,360 @@
 +package naive
 +
 +import (
@@ -895,12 +992,13 @@ index 00000000..eee3ffb6
 +	xnet "github.com/xtls/xray-core/common/net"
 +	"github.com/xtls/xray-core/common/protocol"
 +	"github.com/xtls/xray-core/common/session"
-+	"github.com/xtls/xray-core/common/task"
 +	"github.com/xtls/xray-core/features/routing"
 +	"github.com/xtls/xray-core/transport/internet/reality"
 +	"github.com/xtls/xray-core/transport/internet/stat"
 +	"golang.org/x/net/http2"
 +)
++
++const maxConcurrentStreams = 64
 +
 +type credential struct {
 +	username string
@@ -934,8 +1032,8 @@ index 00000000..eee3ffb6
 +		coverClients: make(map[string]*http.Client, len(config.ServerNames)),
 +	}
 +	for username, password := range config.Accounts {
-+		if username == "" || password == "" {
-+			return nil, errors.New("Naive inbound account user and pass must not be empty")
++		if username == "" || password == "" || strings.Contains(username, ":") {
++			return nil, errors.New("Naive inbound account user/pass must not be empty and user must not contain ':'")
 +		}
 +		token := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
 +		server.credentials = append(server.credentials, credential{
@@ -995,12 +1093,9 @@ index 00000000..eee3ffb6
 +		return errors.New("Naive inbound only supports TCP")
 +	}
 +	serverName, negotiatedProtocol, ok := reality.ConnectionInfo(unwrapStatsConnection(conn))
-+	serverName = canonicalHost(serverName)
-+	if !ok || negotiatedProtocol != "h2" {
-+		return errors.New("Naive inbound requires an authenticated REALITY connection with ALPN h2")
-+	}
-+	if _, allowed := s.serverNames[serverName]; !allowed {
-+		return errors.New("Naive inbound received an unexpected REALITY serverName")
++	serverName, err := s.validateRealityConnection(serverName, negotiatedProtocol, ok)
++	if err != nil {
++		return err
 +	}
 +
 +	if inbound := session.InboundFromContext(ctx); inbound != nil {
@@ -1014,12 +1109,23 @@ index 00000000..eee3ffb6
 +		serverName: serverName,
 +	}
 +	defer conn.Close()
-+	var h2Server http2.Server
++	h2Server := http2.Server{MaxConcurrentStreams: maxConcurrentStreams}
 +	h2Server.ServeConn(conn, &http2.ServeConnOpts{
 +		Context: ctx,
 +		Handler: handler,
 +	})
 +	return nil
++}
++
++func (s *Server) validateRealityConnection(serverName, negotiatedProtocol string, authenticated bool) (string, error) {
++	serverName = canonicalHost(serverName)
++	if !authenticated || negotiatedProtocol != "h2" {
++		return "", errors.New("Naive inbound requires an authenticated REALITY connection with ALPN h2")
++	}
++	if _, allowed := s.serverNames[serverName]; !allowed {
++		return "", errors.New("Naive inbound received an unexpected REALITY serverName")
++	}
++	return serverName, nil
 +}
 +
 +type connectionHandler struct {
@@ -1036,6 +1142,12 @@ index 00000000..eee3ffb6
 +	if r.Method != http.MethodConnect {
 +		h.serveCover(w, r)
 +		return
++	}
++	if r.Header.Get("Padding") != "" {
++		// Advertise padding on every CONNECT response, including authentication,
++		// authority and dispatch errors, so a failed first stream cannot leave the
++		// client and server with different framing state.
++		w.Header().Set("Padding", responsePadding())
 +	}
 +
 +	username, ok := h.server.authenticate(r.Header.Get("Proxy-Authorization"))
@@ -1076,7 +1188,17 @@ index 00000000..eee3ffb6
 +		streamInbound.CanSpliceCopy = 3
 +		ctx = session.ContextWithInbound(ctx, &streamInbound)
 +	}
-+	content := &session.Content{Protocol: "http/2"}
++	content := &session.Content{}
++	if inherited := session.ContentFromContext(ctx); inherited != nil {
++		*content = *inherited
++		if inherited.Attributes != nil {
++			content.Attributes = make(map[string]string, len(inherited.Attributes)+1)
++			for name, value := range inherited.Attributes {
++				content.Attributes[name] = value
++			}
++		}
++	}
++	content.Protocol = "http/2"
 +	content.SetAttribute(":method", http.MethodConnect)
 +	ctx = session.ContextWithContent(ctx, content)
 +	return ctx
@@ -1107,9 +1229,6 @@ index 00000000..eee3ffb6
 +	content.SetAttribute(":authority", r.Host)
 +
 +	usePadding := r.Header.Get("Padding") != ""
-+	if usePadding {
-+		w.Header().Set("Padding", responsePadding())
-+	}
 +	controller := http.NewResponseController(w)
 +	writeSuccess := func() error {
 +		w.WriteHeader(http.StatusOK)
@@ -1171,7 +1290,42 @@ index 00000000..eee3ffb6
 +		}
 +		return err
 +	}
-+	return task.Run(ctx, upload, download)
++	return runTunnel(upload, download, func() {
++		_ = r.Body.Close()
++		common.Interrupt(link.Writer)
++	}, func() {
++		common.Interrupt(link.Reader)
++	})
++}
++
++// runTunnel keeps the response/download direction in the handler goroutine.
++// The HTTP/2 ResponseWriter is invalid as soon as ServeHTTP returns, so a
++// download goroutine must never outlive the handler. Whichever direction fails
++// interrupts the other one, and both directions have stopped before return.
++func runTunnel(upload, download func() error, interruptUpload, interruptDownload func()) error {
++	uploadDone := make(chan error, 1)
++	go func() {
++		err := upload()
++		uploadDone <- err
++		if err != nil {
++			interruptDownload()
++		}
++	}()
++
++	downloadErr := download()
++	interruptUpload()
++	uploadErr := <-uploadDone
++
++	// A clean target EOF is authoritative: interrupting the still-open request
++	// body may make upload report a synthetic close error, but the handler must
++	// return now so HTTP/2 emits END_STREAM to the client.
++	if downloadErr == nil {
++		return nil
++	}
++	if uploadErr != nil {
++		return uploadErr
++	}
++	return downloadErr
 +}
 +
 +func init() {
@@ -1181,10 +1335,10 @@ index 00000000..eee3ffb6
 +}
 diff --git a/proxy/naive/server_test.go b/proxy/naive/server_test.go
 new file mode 100644
-index 00000000..df11e6ec
+index 00000000..8eef9655
 --- /dev/null
 +++ b/proxy/naive/server_test.go
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,587 @@
 +package naive
 +
 +import (
@@ -1197,12 +1351,16 @@ index 00000000..df11e6ec
 +	"net/http"
 +	"net/http/httptest"
 +	"net/url"
++	"strings"
 +	"sync"
 +	"sync/atomic"
 +	"testing"
++	"time"
 +
 +	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/buf"
 +	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/session"
 +	"github.com/xtls/xray-core/features/routing"
 +	"github.com/xtls/xray-core/transport"
 +	"github.com/xtls/xray-core/transport/pipe"
@@ -1219,6 +1377,8 @@ index 00000000..df11e6ec
 +	started chan struct{}
 +	release chan struct{}
 +}
++
++type targetCloseDispatcher struct{}
 +
 +func (*failingDispatcher) Start() error      { return nil }
 +func (*failingDispatcher) Close() error      { return nil }
@@ -1239,6 +1399,22 @@ index 00000000..df11e6ec
 +	return new(echoDispatcher).Dispatch(context.Background(), net.Destination{})
 +}
 +func (*blockingDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
++	return nil
++}
++
++func (*targetCloseDispatcher) Start() error      { return nil }
++func (*targetCloseDispatcher) Close() error      { return nil }
++func (*targetCloseDispatcher) Type() interface{} { return routing.DispatcherType() }
++func (*targetCloseDispatcher) Dispatch(context.Context, net.Destination) (*transport.Link, error) {
++	_, uplinkWriter := pipe.New(pipe.WithSizeLimit(1024 * 1024))
++	downlinkReader, downlinkWriter := pipe.New(pipe.WithSizeLimit(1024 * 1024))
++	go func() {
++		_ = downlinkWriter.WriteMultiBuffer(buf.MultiBuffer{buf.FromBytes([]byte("target closed"))})
++		common.Close(downlinkWriter)
++	}()
++	return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
++}
++func (*targetCloseDispatcher) DispatchLink(context.Context, net.Destination, *transport.Link) error {
 +	return nil
 +}
 +
@@ -1299,6 +1475,94 @@ index 00000000..df11e6ec
 +		if _, ok := server.authenticate(header); ok {
 +			t.Fatalf("invalid credential accepted: %q", header)
 +		}
++	}
++}
++
++func TestAccountUsernameRejectsColon(t *testing.T) {
++	_, err := NewServer(context.Background(), &ServerConfig{
++		Accounts:    map[string]string{"user:name": "pass"},
++		CoverDest:   "127.0.0.1:443",
++		ServerNames: []string{"cover.example"},
++	})
++	if err == nil {
++		t.Fatal("username containing ':' was accepted")
++	}
++}
++
++func TestValidateRealityConnection(t *testing.T) {
++	server := testServer(t)
++	if _, err := server.validateRealityConnection("cover.example", "h2", false); err == nil {
++		t.Fatal("unauthenticated connection passed the REALITY gate")
++	}
++	if _, err := server.validateRealityConnection("cover.example", "http/1.1", true); err == nil {
++		t.Fatal("wrong ALPN passed the REALITY gate")
++	}
++	if _, err := server.validateRealityConnection("other.example", "h2", true); err == nil {
++		t.Fatal("unexpected SNI passed the REALITY gate")
++	}
++	name, err := server.validateRealityConnection("COVER.EXAMPLE.", "h2", true)
++	if err != nil || name != "cover.example" {
++		t.Fatalf("valid REALITY metadata rejected: name=%q err=%v", name, err)
++	}
++}
++
++func TestStreamContextPreservesSniffing(t *testing.T) {
++	inherited := &session.Content{
++		Protocol:        "original",
++		SniffingRequest: session.SniffingRequest{Enabled: true, RouteOnly: true},
++		Attributes:      map[string]string{"existing": "value"},
++		SkipDNSResolve:  true,
++	}
++	ctx := session.ContextWithContent(context.Background(), inherited)
++	content := session.ContentFromContext(streamContext(ctx, "user", 7))
++	if !content.SniffingRequest.Enabled || !content.SniffingRequest.RouteOnly || !content.SkipDNSResolve {
++		t.Fatalf("inherited content was lost: %+v", content)
++	}
++	if content.Protocol != "http/2" || content.Attribute("existing") != "value" ||
++		content.Attribute(":method") != http.MethodConnect {
++		t.Fatalf("stream metadata was not merged: %+v", content)
++	}
++	content.SetAttribute("existing", "changed")
++	if inherited.Attribute("existing") != "value" {
++		t.Fatal("stream attributes alias the parent connection")
++	}
++}
++
++func TestRunTunnelWaitsForUploadBeforeHandlerReturn(t *testing.T) {
++	uploadRelease := make(chan struct{})
++	uploadExited := make(chan struct{})
++	err := runTunnel(func() error {
++		<-uploadRelease
++		close(uploadExited)
++		return errors.New("request body closed")
++	}, func() error {
++		return nil
++	}, func() {
++		close(uploadRelease)
++	}, func() {})
++	if err != nil {
++		t.Fatalf("clean target EOF returned %v", err)
++	}
++	select {
++	case <-uploadExited:
++	default:
++		t.Fatal("upload goroutine outlived runTunnel")
++	}
++}
++
++func TestRunTunnelUploadFailureInterruptsDownload(t *testing.T) {
++	uploadErr := errors.New("upload failed")
++	downloadRelease := make(chan struct{})
++	err := runTunnel(func() error {
++		return uploadErr
++	}, func() error {
++		<-downloadRelease
++		return errors.New("download interrupted")
++	}, func() {}, func() {
++		close(downloadRelease)
++	})
++	if !errors.Is(err, uploadErr) {
++		t.Fatalf("got %v, want upload error", err)
 +	}
 +}
 +
@@ -1493,6 +1757,82 @@ index 00000000..df11e6ec
 +	<-serveDone
 +}
 +
++func TestConnectErrorStillNegotiatesPadding(t *testing.T) {
++	server := testServer(t)
++	handler := &connectionHandler{server: server, dispatcher: new(echoDispatcher), serverName: "cover.example"}
++	request := (&http.Request{
++		Method:     http.MethodConnect,
++		URL:        &url.URL{},
++		Host:       "origin.example:443",
++		ProtoMajor: 2,
++		Header:     http.Header{"Padding": []string{"request-padding"}},
++		Body:       io.NopCloser(bytes.NewReader(nil)),
++	}).WithContext(context.Background())
++	recorder := httptest.NewRecorder()
++	handler.ServeHTTP(recorder, request)
++	if recorder.Code != http.StatusProxyAuthRequired || recorder.Header().Get("Padding") == "" {
++		t.Fatalf("status=%d padding=%q", recorder.Code, recorder.Header().Get("Padding"))
++	}
++}
++
++func TestHTTP2TargetCloseEmitsEndStream(t *testing.T) {
++	server := testServer(t)
++	handler := &connectionHandler{server: server, dispatcher: new(targetCloseDispatcher), serverName: "cover.example"}
++	serverConn, clientConn := stdnet.Pipe()
++	serveDone := make(chan struct{})
++	go func() {
++		defer close(serveDone)
++		h2Server := http2.Server{MaxConcurrentStreams: maxConcurrentStreams}
++		h2Server.ServeConn(serverConn, &http2.ServeConnOpts{
++			Context: context.Background(),
++			Handler: handler,
++		})
++	}()
++
++	transport := new(http2.Transport)
++	client, err := transport.NewClientConn(clientConn)
++	if err != nil {
++		t.Fatal(err)
++	}
++	requestBody, keepOpen := io.Pipe()
++	defer keepOpen.Close()
++	request := &http.Request{
++		Method: http.MethodConnect,
++		URL:    &url.URL{Host: "origin.example:443"},
++		Host:   "origin.example:443",
++		Header: http.Header{"Proxy-Authorization": []string{
++			"Basic " + base64.StdEncoding.EncodeToString([]byte("user:pass")),
++		}},
++		Body: requestBody,
++	}
++	response, err := client.RoundTrip(request)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer response.Body.Close()
++
++	type readResult struct {
++		body []byte
++		err  error
++	}
++	readDone := make(chan readResult, 1)
++	go func() {
++		body, err := io.ReadAll(response.Body)
++		readDone <- readResult{body: body, err: err}
++	}()
++	select {
++	case result := <-readDone:
++		if result.err != nil || string(result.body) != "target closed" {
++			t.Fatalf("body=%q err=%v", result.body, result.err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("target EOF did not produce HTTP/2 END_STREAM")
++	}
++
++	_ = clientConn.Close()
++	<-serveDone
++}
++
 +func TestCoverRequestIsStrictAndSanitized(t *testing.T) {
 +	server := testServer(t)
 +	server.coverClients["cover.example"] = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
@@ -1527,25 +1867,41 @@ index 00000000..df11e6ec
 +	}
 +}
 +
-+func TestCoverRejectsHostAndUnsafeMethod(t *testing.T) {
++func TestCoverForwardsMethodHostAndBody(t *testing.T) {
 +	server := testServer(t)
-+	handler := &connectionHandler{server: server, dispatcher: new(echoDispatcher), serverName: "cover.example"}
-+	tests := []struct {
-+		method string
-+		host   string
-+		status int
-+	}{
-+		{method: http.MethodGet, host: "other.example", status: http.StatusMisdirectedRequest},
-+		{method: http.MethodPost, host: "cover.example", status: http.StatusMethodNotAllowed},
-+	}
-+	for _, test := range tests {
-+		request := httptest.NewRequest(test.method, "https://"+test.host+"/", nil)
-+		request.ProtoMajor = 2
-+		recorder := httptest.NewRecorder()
-+		handler.ServeHTTP(recorder, request)
-+		if recorder.Code != test.status {
-+			t.Errorf("method=%s host=%s: status=%d", test.method, test.host, recorder.Code)
++	server.coverClients["cover.example"] = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
++		body, err := io.ReadAll(request.Body)
++		if err != nil {
++			return nil, err
 +		}
++		if request.Method != http.MethodPost || request.URL.Host != "cover.example" ||
++			request.Host != "other.example" || string(body) != "request body" {
++			return nil, errors.New("cover method, host or body was rewritten")
++		}
++		return &http.Response{
++			StatusCode: http.StatusCreated,
++			Header:     make(http.Header),
++			Body:       io.NopCloser(bytes.NewBufferString("created")),
++		}, nil
++	})}
++	handler := &connectionHandler{server: server, dispatcher: new(echoDispatcher), serverName: "cover.example"}
++	request := httptest.NewRequest(http.MethodPost, "https://other.example/resource", strings.NewReader("request body"))
++	request.ProtoMajor = 2
++	recorder := httptest.NewRecorder()
++	handler.ServeHTTP(recorder, request)
++	if recorder.Code != http.StatusCreated || recorder.Body.String() != "created" {
++		t.Fatalf("status=%d body=%q", recorder.Code, recorder.Body.String())
++	}
++}
++
++func TestCoverTransportLimitsFanoutAndPreservesEncoding(t *testing.T) {
++	client := newCoverClient("127.0.0.1:443", "cover.example")
++	transport, ok := client.Transport.(*http.Transport)
++	if !ok {
++		t.Fatalf("transport type %T", client.Transport)
++	}
++	if transport.MaxConnsPerHost != 8 || !transport.DisableCompression {
++		t.Fatalf("MaxConnsPerHost=%d DisableCompression=%v", transport.MaxConnsPerHost, transport.DisableCompression)
 +	}
 +}
 +

@@ -1,4 +1,4 @@
-From 92e09e0ae67899daa12d79f06f85301fe45a2edc Mon Sep 17 00:00:00 2001
+From 58250662892f7d910a38c2e999305075ab80bb89 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Sun, 12 Jul 2026 14:40:26 +0800
 Subject: [PATCH] feat: add REALITY TLS for Naive H2
@@ -8,7 +8,7 @@ Subject: [PATCH] feat: add REALITY TLS for Naive H2
  src/net/http/http_network_session.h           |   6 +
  src/net/socket/connect_job.cc                 |   6 +-
  src/net/socket/connect_job.h                  |   4 +-
- src/net/socket/connect_job_params_factory.cc  |  24 +-
+ src/net/socket/connect_job_params_factory.cc  |  28 +-
  src/net/socket/ssl_client_socket_impl.cc      | 274 ++++++++++++++++--
  src/net/socket/ssl_client_socket_impl.h       |   7 +
  src/net/ssl/ssl_config.h                      |  22 ++
@@ -23,7 +23,7 @@ Subject: [PATCH] feat: add REALITY TLS for Naive H2
  .../boringssl/src/ssl/ssl_key_share.cc        |  24 ++
  src/third_party/boringssl/src/ssl/ssl_lib.cc  |  44 ++-
  .../boringssl/src/ssl/tls13_client.cc         |   8 +
- 19 files changed, 689 insertions(+), 38 deletions(-)
+ 19 files changed, 693 insertions(+), 38 deletions(-)
 
 diff --git a/src/net/http/http_network_session.cc b/src/net/http/http_network_session.cc
 index 0ccbec3f..b5d1dd93 100644
@@ -110,10 +110,10 @@ index fb63230d..09e5351e 100644
  
  // When a host resolution completes, OnHostResolutionCallback() is invoked. If
 diff --git a/src/net/socket/connect_job_params_factory.cc b/src/net/socket/connect_job_params_factory.cc
-index 83ba68d5..e79727cb 100644
+index 83ba68d5..af7a0602 100644
 --- a/src/net/socket/connect_job_params_factory.cc
 +++ b/src/net/socket/connect_job_params_factory.cc
-@@ -206,6 +206,24 @@ ConnectJobParams CreateProxyParams(
+@@ -206,6 +206,28 @@ ConnectJobParams CreateProxyParams(
      proxy_server_ssl_config.proxy_chain = proxy_chain;
      proxy_server_ssl_config.proxy_chain_index = proxy_chain_index;
      proxy_server_ssl_config.session_usage = SessionUsage::kProxy;
@@ -128,8 +128,12 @@ index 83ba68d5..e79727cb 100644
 +      CHECK(proxy_server.is_https());
 +      CHECK_EQ(proxy_server.host_port_pair().host(), reality.server_name);
 +      proxy_server_ssl_config.reality_config = reality;
++      // Keep Chromium's normal TLS 1.2 minimum in the ClientHello. Raising the
++      // minimum to TLS 1.3 removes TLS 1.2 cipher suites and extensions, which
++      // makes REALITY traffic distinguishable from Chromium. The completed
++      // handshake is still required to negotiate TLS 1.3 below.
 +      proxy_server_ssl_config.version_min_override =
-+          SSL_PROTOCOL_VERSION_TLS1_3;
++          SSL_PROTOCOL_VERSION_TLS1_2;
 +      proxy_server_ssl_config.version_max_override =
 +          SSL_PROTOCOL_VERSION_TLS1_3;
 +      proxy_server_ssl_config.early_data_enabled = false;
@@ -138,7 +142,7 @@ index 83ba68d5..e79727cb 100644
    }
  
    // Create the nested parameters over which the connection to the proxy
-@@ -232,8 +250,12 @@ ConnectJobParams CreateProxyParams(
+@@ -232,8 +254,12 @@ ConnectJobParams CreateProxyParams(
      // TODO(crbug.com/40181080): For an http-like proxy, should this pass a
      // `SchemeHostPort`, so proxies can participate in ECH? Note doing so
      // with `SCHEME_HTTP` requires handling the HTTPS record upgrade.
@@ -153,7 +157,7 @@ index 83ba68d5..e79727cb 100644
          SupportedProtocolsFromSSLConfig(proxy_server_ssl_config)));
    } else {
 diff --git a/src/net/socket/ssl_client_socket_impl.cc b/src/net/socket/ssl_client_socket_impl.cc
-index b3d4cb91..bb296147 100644
+index b3d4cb91..427299c1 100644
 --- a/src/net/socket/ssl_client_socket_impl.cc
 +++ b/src/net/socket/ssl_client_socket_impl.cc
 @@ -8,9 +8,11 @@
@@ -295,7 +299,7 @@ index b3d4cb91..bb296147 100644
 +    const RealityConfig& reality = *ssl_config_.reality_config;
 +    if (ssl_config_.session_usage != SessionUsage::kProxy ||
 +        host_is_ip_address || host_and_port_.host() != reality.server_name ||
-+        ssl_config_.version_min_override != SSL_PROTOCOL_VERSION_TLS1_3 ||
++        ssl_config_.version_min_override != SSL_PROTOCOL_VERSION_TLS1_2 ||
 +        ssl_config_.version_max_override != SSL_PROTOCOL_VERSION_TLS1_3 ||
 +        !ssl_config_.ech_config_list.empty() ||
 +        std::ranges::find(ssl_config_.alpn_protos, NextProto::kProtoHTTP2) ==
@@ -307,9 +311,9 @@ index b3d4cb91..bb296147 100644
 +                                 reality.short_id.data())) {
 +      return ERR_UNEXPECTED;
 +    }
-+    // REALITY v1 is a full-handshake-only protocol. BoringSSL's cache is
-+    // already external, and this additionally suppresses TLS tickets.
-+    SSL_set_options(ssl_.get(), SSL_OP_NO_TICKET);
++    // REALITY v1 is a full-handshake-only protocol. IsCachingEnabled() keeps
++    // received tickets out of Chromium's external cache; leave ticket support
++    // advertised so this first ClientHello retains Chromium's normal shape.
 +  }
 +
    const std::vector<uint16_t> supported_groups =

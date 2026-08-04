@@ -43,6 +43,7 @@ Xray dispatcher 建立连接。
 - 该域名必须出现在服务端 `serverNames` 中。
 - 服务端 `dest` 是 fallback/伪装目标，应支持该 SNI、TLS 1.3 和 H2。
 - NAT VPS 可以使用非 443 公网映射端口，只需把该端口写入客户端 `address`。
+- 服务端应启用 `maxTimeDiff`（示例为 60000 毫秒）；native Naive 入站在省略时也会采用该值，避免抓获的 REALITY ClientHello 被无限期重放。
 
 ## 从补丁编译
 
